@@ -124,6 +124,10 @@ def claude(models, messages, system=None, max_tokens=2000, tools=None):
                 if tools:
                     kw["tools"] = tools
                 r = client.messages.create(**kw)
+                if r.stop_reason == "max_tokens" and kw["max_tokens"] < 32000:
+                    # reply was cut off (newer models can spend tokens thinking first): retry with more room
+                    max_tokens = kw["max_tokens"] * 2
+                    continue
                 texts = [b.text for b in r.content if getattr(b, "type", "") == "text"]
                 if r.stop_reason == "pause_turn":
                     msgs = msgs + [{"role": "assistant", "content": r.content}]
@@ -288,7 +292,7 @@ def handle_reply(r, msg, frm, subj):
         "\"their_budget_gbp\": number or null, \"deliverables\": \"...\" or null, "
         "\"usage_rights\": \"...\" or null, \"exclusivity\": \"...\" or null, \"deadline\": \"...\" or null}\n\n"
         f"From: {frm}\nSubject: {subj}\n\n{text}")
-    res = extract_json(claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=300)) or {}
+    res = extract_json(claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=2000)) or {}
     cat = res.get("category", "other")
     if cat == "out_of_office":
         return
@@ -332,7 +336,7 @@ def write_rate_reply(r, their_text, their_budget):
         "(deliverables, timings, usage and exclusivity) and say Charesa will review it and confirm personally. "
         "Under 150 words. "
         "End with the signature exactly as given. Return only the email body.")
-    return claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=800).strip()
+    return claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=4000).strip()
 
 
 # ---------------- 2. follow-ups ----------------
@@ -380,7 +384,7 @@ def write_followup(r, n):
         f"Write follow-up #{n} to {r['contact_name'] or r['company'] + ' team'} at {r['company']} ({r['type']}). "
         f"Original subject: {r['subject']}. Context: {r['hook']}. 2-4 sentences. {extra} "
         "Include one sample link. End with the signature exactly as given. Return only the email body.")
-    return claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=500).strip()
+    return claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=4000).strip()
 
 
 # ---------------- 3. find contacts ----------------
@@ -421,7 +425,7 @@ def discover(rows, searched, needed):
             "Return ONLY a JSON array: [{\"company\": \"\", \"type\": \"brand|agency\", \"email\": \"\", "
             "\"contact_name\": \"\", \"role\": \"\", \"source_url\": \"\", \"hook\": \"\"}]")
         try:
-            text = claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=4000, tools=[WEB_SEARCH])
+            text = claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=16000, tools=[WEB_SEARCH])
         except Exception as e:
             LOG["errors"].append(f"Contact search failed: {e}")
             break
@@ -480,9 +484,12 @@ def write_pitch(r):
         "Reply in exactly this format and nothing else:\nSUBJECT: <subject line>\nBODY:\n<email body>")
     last_err = None
     for _ in range(3):
-        out = claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=1200)
+        out = claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=4000)
         try:
-            return parse_email(out)
+            subject, body = parse_email(out)
+            if PROFILE["email"] not in body:
+                raise ValueError("pitch looked cut off (no signature)")
+            return subject, body
         except ValueError as e:
             last_err = e
     raise last_err
