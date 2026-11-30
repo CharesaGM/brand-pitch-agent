@@ -463,6 +463,7 @@ def write_pitch(r):
         "RULES: use the stats in proof_points exactly - never invent or round up numbers. "
         "Only say she has used a brand's products if a 'used on camera' note is given below. "
         "Never mention prices in this first email. Never use em dashes. "
+        "Never mention how or where you found their email address. "
         "Follow every rule in writing_rules strictly.\n\n"
         f"CREATOR PROFILE:\n{json.dumps(PROFILE, indent=1)}\n\n"
         "STRUCTURE (adapt the wording to each company):\n"
