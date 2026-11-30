@@ -4,7 +4,7 @@ Finds published creator/PR contacts at beauty brands and influencer agencies,
 sends personalised pitches from Gmail, follows up, replies with rates when asked,
 and emails a daily report.
 """
-import os, io, re, csv, json, ssl, time, random, smtplib, imaplib, email
+import os, io, re, csv, json, urllib.request, urllib.error, ssl, time, random, smtplib, imaplib, email
 from email.message import EmailMessage
 from email.utils import make_msgid, formatdate, parseaddr
 from email.header import decode_header, make_header
@@ -63,6 +63,14 @@ ACTIVE = ["sent", "followup1", "followup2"]
 client = anthropic.Anthropic()
 NOW = datetime.now(timezone.utc)
 TEST_PITCHES = []
+SEASON = {11: "Christmas and New Year", 12: "New Year and Valentine's", 1: "Valentine's and spring",
+          2: "spring", 3: "spring and summer", 4: "summer", 5: "summer", 6: "summer and back-to-school",
+          7: "back-to-school and autumn", 8: "autumn", 9: "autumn and Christmas", 10: "Christmas and party-season"
+          }[datetime.now(timezone.utc).month]
+APOLLO_KEY = os.environ.get("APOLLO_API_KEY", "").strip()
+APOLLO_DAILY = 3          # free plan = 75 email credits a month, about 3 a weekday
+APOLLO_MONTHLY = 75
+LOG_LINKEDIN = []
 LOG = {"sent": [], "followups": [], "replies": [], "bounced": [], "rate_cards": [],
        "found": 0, "errors": []}
 
@@ -453,6 +461,114 @@ def discover(rows, searched, needed):
     LOG["found"] += added
 
 
+
+# ---------------- 3b. named contacts (LinkedIn-style search via Apollo) ----------------
+# Same method talent managers use: find the actual influencer / partnerships person at the
+# brand (filtered by job title and country), then unlock their work email.
+BRAND_TITLES = ["influencer marketing", "influencer", "creator partnerships", "creator marketing",
+                "brand partnerships", "partnerships manager", "social media manager", "PR manager",
+                "communications manager", "community manager"]
+AGENCY_TITLES = ["influencer", "talent", "creator partnerships", "account manager",
+                 "campaign manager", "account director", "social media"]
+
+
+def apollo_post(path, payload):
+    req = urllib.request.Request(
+        "https://api.apollo.io/api/v1/" + path, data=json.dumps(payload).encode(),
+        headers={"x-api-key": APOLLO_KEY, "Content-Type": "application/json",
+                 "Cache-Control": "no-cache", "accept": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=40) as resp:
+        return json.loads(resp.read().decode() or "{}")
+
+
+def title_score(title, kind):
+    t = (title or "").lower()
+    order = AGENCY_TITLES if kind == "agency" else BRAND_TITLES
+    for i, key in enumerate(order):
+        if key.lower() in t:
+            return len(order) - i + (2 if "manager" in t or "lead" in t or "head" in t else 0)
+    return 0
+
+
+def find_named_contacts(rows, searched):
+    if not APOLLO_KEY:
+        return
+    month = NOW.strftime("%Y-%m")
+    usage = searched.get("_apollo", {})
+    if usage.get("month") != month:
+        usage = {"month": month, "used": 0, "tried": []}
+    budget = min(APOLLO_DAILY, APOLLO_MONTHLY - usage["used"])
+    if budget <= 0:
+        return
+    order = [norm(c) for c in PROFILE["targets"]["brands"] + PROFILE["targets"]["agencies"]]
+    named = {norm(r["company"]) for r in rows if r["contact_name"]}
+    candidates = [r for r in rows if not r["contact_name"] and r["status"] in ("new", "sent", "followup1", "followup2")
+                  and norm(r["company"]) not in named and norm(r["company"]) not in usage["tried"]
+                  and r["email"].split("@")[-1] not in FREEMAIL]
+    candidates.sort(key=lambda r: order.index(norm(r["company"])) if norm(r["company"]) in order else 999)
+    have_emails = {r["email"].lower() for r in rows}
+    for r in candidates:
+        if budget <= 0:
+            break
+        domain = r["email"].split("@")[-1]
+        kind = r["type"] or "brand"
+        usage["tried"].append(norm(r["company"]))
+        try:
+            people = []
+            for locs in (["United Kingdom"], ["United States"]):
+                res = apollo_post("mixed_people/api_search", {
+                    "q_organization_domains_list": [domain], "person_titles": AGENCY_TITLES if kind == "agency" else BRAND_TITLES,
+                    "person_locations": locs, "per_page": 25, "page": 1})
+                people = res.get("people") or res.get("contacts") or []
+                if people:
+                    break
+            people = sorted(people, key=lambda p: title_score(p.get("title"), kind), reverse=True)
+            if not people or title_score(people[0].get("title"), kind) == 0:
+                continue
+            best = people[0]
+            match = apollo_post("people/match", {"id": best.get("id"), "reveal_personal_emails": False})
+            budget -= 1
+            usage["used"] += 1
+            person = match.get("person") or {}
+            em = (person.get("email") or "").lower()
+            name = person.get("name") or " ".join(x for x in [person.get("first_name"), person.get("last_name")] if x)
+            title = person.get("title") or best.get("title") or ""
+            if em and valid_email(em) and "not_unlocked" not in em and em not in have_emails \
+                    and person.get("email_status") not in ("unavailable",):
+                hook = r["hook"]
+                if r["status"] == "new":
+                    r["notes"] = (r["notes"] + f" generic inbox was {r['email']}").strip()
+                    r.update({"email": em, "contact_name": name, "role": title})
+                else:
+                    rows.append({k: "" for k in FIELDS} | {
+                        "company": r["company"], "type": kind, "email": em, "contact_name": name, "role": title,
+                        "source_url": "apollo", "hook": hook, "status": "new", "added_at": now_iso(),
+                        "followups": "0", "notes": "named contact"})
+                have_emails.add(em)
+                LOG["named"] = LOG.get("named", 0) + 1
+            elif person.get("linkedin_url"):
+                LOG_LINKEDIN.append({"company": r["company"], "name": name, "title": title,
+                                     "url": person["linkedin_url"]})
+        except urllib.error.HTTPError as e:
+            LOG["errors"].append(f"Apollo lookup for {r['company']} failed: HTTP {e.code}")
+            if e.code in (401, 403, 422, 429):
+                break
+        except Exception as e:
+            LOG["errors"].append(f"Apollo lookup for {r['company']} failed: {e}")
+    searched["_apollo"] = usage
+
+
+def linkedin_note(item):
+    prompt = (f"Write a LinkedIn connection note (max 200 characters, no emojis, no links) from Charesa Gayle, "
+              f"a London creator with 12M views on her biggest video who makes makeup tutorials, to {item['name']} "
+              f"({item['title']}) at {item['company']}. Just say who she is and that she'd love to connect about "
+              f"creator partnerships. Return only the note.")
+    try:
+        return claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=1500).strip()[:200]
+    except Exception:
+        return ""
+
+
 # ---------------- 4. pitches ----------------
 def write_pitch(r):
     used = PROFILE.get("brands_already_used_on_camera", {})
@@ -476,8 +592,9 @@ def write_pitch(r):
         "Agency: say she'd love to be considered for their beauty and lifestyle clients, naming 1-2 from the hook.\n"
         "5. The offer as 2 bullets, worded as in 'offer'.\n"
         "6. 'Two recent lip tutorials:' then both sample links on their own lines.\n"
-        "7. Close: happy to share her rate card, ask who the best person is for creator partnerships.\n"
-        "8. The signature exactly as given.")
+        f"7. One short line saying she'd love to be part of their upcoming {SEASON} campaigns.\n"
+        "8. Close: happy to share her rate card, ask who the best person is for creator partnerships.\n"
+        "9. The signature exactly as given.")
     user = (
         f"Company: {r['company']} ({r['type']})\nContact name: {r['contact_name'] or 'unknown'}\n"
         f"Role: {r['role'] or 'unknown'}\nHook/research: {r['hook']}\n"
@@ -571,6 +688,12 @@ def report(rows):
     if LOG["bounced"]:
         lines.append(f"Bounced (will find new contacts): {', '.join(r['company'] for r in LOG['bounced'])}")
     lines.append(f"New contacts found: {LOG['found']}")
+    if LOG.get("named"):
+        lines.append(f"Named decision-makers found (influencer/partnerships people): {LOG['named']}")
+    if LOG_LINKEDIN:
+        lines.append("\n💼 LINKEDIN (no email available - send these a connection request with the note):")
+        for it in LOG_LINKEDIN:
+            lines.append(f"• {it['name']}, {it['title']} at {it['company']}\n  {it['url']}\n  Note: {linkedin_note(it)}")
     lines.append("")
     lines.append("Pipeline: " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
     if LOG["errors"]:
@@ -608,6 +731,11 @@ def main():
     waiting = len([r for r in rows if r["status"] == "new"])
     if waiting < limit:
         discover(rows, searched, limit - waiting)
+        save_contacts(rows)
+        save_searched(searched)
+
+    if not TEST_MODE:
+        find_named_contacts(rows, searched)
         save_contacts(rows)
         save_searched(searched)
 
