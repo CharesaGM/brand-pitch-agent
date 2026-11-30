@@ -9,6 +9,10 @@ on:
         description: "Test run: send 3 pitches to my inbox only"
         type: boolean
         default: true
+      hunter_check:
+        description: "Only check the Hunter key (sends nothing)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,7 +42,8 @@ jobs:
           STATE_KEY: ${{ secrets.STATE_KEY }}
           HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
           TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test && 'true' || 'false' }}
-        run: python agent.py
+        run: |
+          if [ "${{ inputs.hunter_check }}" = "true" ]; then python check_hunter.py; else python agent.py; fi
 
       - name: Save contacts and progress
         if: always()
