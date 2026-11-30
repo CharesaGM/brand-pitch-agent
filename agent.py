@@ -427,7 +427,8 @@ def discover(rows, searched, needed):
             "Brands: titles like Influencer Marketing Manager, Creator Partnerships Manager, Influencer & Social Lead, "
             "Brand Partnerships Manager, PR Manager. Agencies: Talent Manager, Account Manager, Influencer Campaign Manager. "
             "Prefer people based in the UK, then the US. They must currently work there.\n"
-            "Also give the company's website domain (e.g. revolutionbeauty.com) and the person's LinkedIn or profile URL.\n"
+            "Also give the company's website domain (e.g. revolutionbeauty.com), plus the domain its staff emails use if "
+            "different (e.g. Fenty Beauty staff use kendobrands.com) in 'email_domain', and the person's LinkedIn or profile URL.\n"
             "If the person's own work email is written on a web page you saw, include it; otherwise leave email empty. "
             "STRICT RULE: never guess or build an email from a pattern, and never invent a person.\n"
             "Skip a company if you cannot find a real named person. Also give a one-line 'hook': for a brand, 1-2 specific current lip or "
@@ -436,7 +437,7 @@ def discover(rows, searched, needed):
             "about your search. Use an empty string if you found nothing.\n\n"
             f"Companies:\n{listing}\n\n"
             "Return ONLY a JSON array: [{\"company\": \"\", \"type\": \"brand|agency\", \"domain\": \"\", "
-            "\"contact_name\": \"\", \"role\": \"\", \"person_url\": \"\", \"email\": \"\", "
+            "\"email_domain\": \"\", \"contact_name\": \"\", \"role\": \"\", \"person_url\": \"\", \"email\": \"\", "
             "\"source_url\": \"\", \"hook\": \"\"}]")
         try:
             text = claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=16000, tools=[WEB_SEARCH])
@@ -450,7 +451,8 @@ def discover(rows, searched, needed):
             em = (f.get("email") or "").strip().lower()
             comp = (f.get("company") or "").strip()
             name = (f.get("contact_name") or "").strip()
-            domain = (f.get("domain") or "").strip().lower().replace("https://", "").replace("http://", "").replace("www.", "").strip("/")
+            clean = lambda x: (x or "").strip().lower().replace("https://", "").replace("http://", "").replace("www.", "").strip("/")
+            domain = " ".join(dict.fromkeys(x for x in (clean(f.get("domain")), clean(f.get("email_domain"))) if x))
             if not comp or not name or norm(comp) in have_companies:
                 continue
             if em and (not valid_email(em) or em in have_emails):
@@ -496,6 +498,30 @@ def title_score(title, kind):
     return 0
 
 
+# Staff at some brands use their parent company's email domain.
+PARENT_DOMAINS = {"fentybeauty.com": "kendobrands.com", "kvdbeauty.com": "kendobrands.com",
+                  "maybelline.com": "loreal.com", "lorealparis.com": "loreal.com", "nyxcosmetics.com": "loreal.com",
+                  "urbandecay.com": "loreal.com", "lancome.com": "loreal.com", "ysl.com": "loreal.com",
+                  "rimmellondon.com": "coty.com", "sallyhansen.com": "coty.com", "maxfactor.com": "coty.com",
+                  "maccosmetics.com": "estee.com", "bobbibrown.com": "estee.com", "clinique.com": "estee.com",
+                  "esteelauder.com": "estee.com", "toofaced.com": "estee.com", "narscosmetics.com": "shiseido.com",
+                  "charlottetilbury.com": "charlottetilbury.com", "boots.com": "boots.co.uk"}
+
+
+def candidate_domains(r):
+    ds = [d for d in (r.get("domain") or "").split() if d]
+    if not ds and "@" in r["email"]:
+        d = r["email"].split("@")[-1]
+        if d not in FREEMAIL:
+            ds = [d]
+    out = []
+    for d in ds:
+        for x in (d, PARENT_DOMAINS.get(d)):
+            if x and x not in out:
+                out.append(x)
+    return out
+
+
 def row_domain(r):
     if r.get("domain"):
         return r["domain"]
@@ -523,10 +549,14 @@ def find_named_contacts(rows, searched):
             try:
                 if r["contact_name"] and len(r["contact_name"].split()) >= 2:
                     first, last = r["contact_name"].split()[0], r["contact_name"].split()[-1]
-                    d = (hunter_get("email-finder", {"domain": domain, "first_name": first, "last_name": last})
-                         .get("data") or {})
-                    usage["used"] += 1
-                    em, score = (d.get("email") or "").lower(), d.get("score") or 0
+                    em, score = "", 0
+                    for dom in candidate_domains(r) or [domain]:
+                        d = (hunter_get("email-finder", {"domain": dom, "first_name": first, "last_name": last})
+                             .get("data") or {})
+                        em, score = (d.get("email") or "").lower(), d.get("score") or 0
+                        if em:
+                            usage["used"] += 1     # Hunter only charges when it finds an email
+                            break
                 else:
                     res = hunter_get("domain-search", {"domain": domain, "type": "personal",
                                                        "department": "marketing,communication",

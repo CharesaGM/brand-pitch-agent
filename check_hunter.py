@@ -9,5 +9,5 @@ def get(ep, **p):
         return json.loads(r.read().decode())
 acc = get("account")["data"]
 print("Key works. Plan:", acc.get("plan_name"), "| credits:", json.dumps(acc.get("requests", {})))
-d = get("email-finder", domain="fentybeauty.com", first_name="Kristy", last_name="Tran").get("data") or {}
+d = get("email-finder", domain="kendobrands.com", first_name="Kristy", last_name="Tran").get("data") or {}
 print("Test lookup (Fenty influencer manager): email found:", bool(d.get("email")), "| confidence score:", d.get("score"))
