@@ -44,7 +44,7 @@ TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 
 CONTACTS_FILE = "contacts.enc"
 SEARCHED_FILE = "searched.enc"
-FIELDS = ["company", "type", "email", "contact_name", "role", "source_url", "hook",
+FIELDS = ["company", "type", "email", "contact_name", "role", "source_url", "hook", "domain", "person_url", "named",
           "status", "added_at", "sent_at", "subject", "message_ids", "followups",
           "last_sent_at", "reply_category", "reply_summary", "notes"]
 
@@ -68,9 +68,10 @@ SEASON = {11: "Christmas and New Year", 12: "New Year and Valentine's", 1: "Vale
           7: "back-to-school and autumn", 8: "autumn", 9: "autumn and Christmas", 10: "Christmas and party-season"
           }[datetime.now(timezone.utc).month]
 HUNTER_KEY = os.environ.get("HUNTER_API_KEY", "").strip()
-HUNTER_DAILY_LOOKUPS = 2   # free plan = 50 credits a month (1 credit per email revealed)
+HUNTER_DAILY_LOOKUPS = 4   # free plan = 50 credits a month (1 credit per email found)
 HUNTER_MONTHLY = 50
-HUNTER_PER_LOOKUP = 4      # max emails revealed per company
+HUNTER_PER_LOOKUP = 3      # max emails revealed when searching a whole company
+PIPELINE_TARGET = 12       # keep this many researched people waiting for an email
 LOG_LINKEDIN = []
 LOG = {"sent": [], "followups": [], "replies": [], "bounced": [], "rate_cards": [],
        "found": 0, "errors": []}
@@ -420,19 +421,23 @@ def discover(rows, searched, needed):
             "(Target list used up.) Choose new UK or US beauty/makeup brands that work with creators, and influencer " \
             "agencies with beauty clients. Avoid these companies: " + ", ".join(sorted(have_companies))[:3000]
         prompt = (
-            "Find published email addresses for creator partnerships at the companies below, for a London-based "
-            "beauty/lifestyle creator who wants to pitch for UGC and sponsored content.\n"
-            "Best: influencer, creator, partnerships, collabs or social team emails. Next best: PR/press emails. "
-            "Acceptable: a general hello@/info@ only if nothing better is published.\n"
-            "STRICT RULE: only include an email you actually saw written on a web page in your search results. "
-            "Never guess or build an email from a pattern. Skip a company if you find nothing.\n"
-            "Max one email per company. Also give a one-line 'hook': for a brand, 1-2 specific current lip or "
+            "For each company below, find the ONE real person who decides on creator/influencer partnerships, for a "
+            "London-based beauty creator pitching for UGC and sponsored content. Search LinkedIn results, the company's "
+            "team/about pages, agency team pages and press articles.\n"
+            "Brands: titles like Influencer Marketing Manager, Creator Partnerships Manager, Influencer & Social Lead, "
+            "Brand Partnerships Manager, PR Manager. Agencies: Talent Manager, Account Manager, Influencer Campaign Manager. "
+            "Prefer people based in the UK, then the US. They must currently work there.\n"
+            "Also give the company's website domain (e.g. revolutionbeauty.com) and the person's LinkedIn or profile URL.\n"
+            "If the person's own work email is written on a web page you saw, include it; otherwise leave email empty. "
+            "STRICT RULE: never guess or build an email from a pattern, and never invent a person.\n"
+            "Skip a company if you cannot find a real named person. Also give a one-line 'hook': for a brand, 1-2 specific current lip or "
             "complexion products; for an agency, 1-2 beauty brands they have run creator campaigns for. "
             "The hook must be plain facts only (e.g. 'Lip Shift lip liners; Glow Reviver lip oil'), with no commentary "
             "about your search. Use an empty string if you found nothing.\n\n"
             f"Companies:\n{listing}\n\n"
-            "Return ONLY a JSON array: [{\"company\": \"\", \"type\": \"brand|agency\", \"email\": \"\", "
-            "\"contact_name\": \"\", \"role\": \"\", \"source_url\": \"\", \"hook\": \"\"}]")
+            "Return ONLY a JSON array: [{\"company\": \"\", \"type\": \"brand|agency\", \"domain\": \"\", "
+            "\"contact_name\": \"\", \"role\": \"\", \"person_url\": \"\", \"email\": \"\", "
+            "\"source_url\": \"\", \"hook\": \"\"}]")
         try:
             text = claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=16000, tools=[WEB_SEARCH])
         except Exception as e:
@@ -444,16 +449,19 @@ def discover(rows, searched, needed):
         for f in found if isinstance(found, list) else []:
             em = (f.get("email") or "").strip().lower()
             comp = (f.get("company") or "").strip()
-            if not comp or not valid_email(em) or em in have_emails or norm(comp) in have_companies:
+            name = (f.get("contact_name") or "").strip()
+            domain = (f.get("domain") or "").strip().lower().replace("https://", "").replace("http://", "").replace("www.", "").strip("/")
+            if not comp or not name or norm(comp) in have_companies:
                 continue
-            if not (f.get("source_url") or "").startswith("http"):
-                continue
+            if em and (not valid_email(em) or em in have_emails):
+                em = ""
             rows.append({k: "" for k in FIELDS} | {
-                "company": comp, "type": f.get("type") or "brand", "email": em,
-                "contact_name": f.get("contact_name") or "", "role": f.get("role") or "",
-                "source_url": f["source_url"], "hook": f.get("hook") or "",
-                "status": "new", "added_at": now_iso(), "followups": "0"})
-            have_emails.add(em)
+                "company": comp, "type": f.get("type") or "brand", "email": em, "domain": domain,
+                "contact_name": name, "role": f.get("role") or "", "person_url": f.get("person_url") or "",
+                "source_url": f.get("source_url") or "", "hook": f.get("hook") or "",
+                "named": "yes" if em else "", "status": "new", "added_at": now_iso(), "followups": "0"})
+            if em:
+                have_emails.add(em)
             have_companies.add(norm(comp))
             searched[norm(comp)] = now_iso()
             added += 1
@@ -473,9 +481,9 @@ AGENCY_TITLES = ["influencer", "talent", "creator partnerships", "account manage
                  "campaign manager", "account director", "social media", "partnerships"]
 
 
-def hunter_get(params):
+def hunter_get(endpoint, params):
     q = urllib.parse.urlencode(params | {"api_key": HUNTER_KEY})
-    with urllib.request.urlopen("https://api.hunter.io/v2/domain-search?" + q, timeout=40) as resp:
+    with urllib.request.urlopen(f"https://api.hunter.io/v2/{endpoint}?" + q, timeout=40) as resp:
         return json.loads(resp.read().decode() or "{}")
 
 
@@ -488,61 +496,80 @@ def title_score(title, kind):
     return 0
 
 
+def row_domain(r):
+    if r.get("domain"):
+        return r["domain"]
+    d = r["email"].split("@")[-1] if "@" in r["email"] else ""
+    return "" if d in FREEMAIL else d
+
+
 def find_named_contacts(rows, searched):
-    if not HUNTER_KEY:
-        return
+    """Get a real person's work email for each researched contact (the talent-manager method).
+    Only rows with a named person's email ever get pitched."""
     month = NOW.strftime("%Y-%m")
     usage = searched.get("_hunter", {})
     if usage.get("month") != month:
-        usage = {"month": month, "used": 0, "tried": []}
-    lookups = HUNTER_DAILY_LOOKUPS
+        usage = {"month": month, "used": 0}
     order = [norm(c) for c in PROFILE["targets"]["brands"] + PROFILE["targets"]["agencies"]]
-    named = {norm(r["company"]) for r in rows if r["contact_name"]}
-    candidates = [r for r in rows if not r["contact_name"] and r["status"] in ("new", "sent", "followup1", "followup2")
-                  and norm(r["company"]) not in named and norm(r["company"]) not in usage["tried"]
-                  and r["email"].split("@")[-1] not in FREEMAIL]
-    candidates.sort(key=lambda r: order.index(norm(r["company"])) if norm(r["company"]) in order else 999)
-    have_emails = {r["email"].lower() for r in rows}
-    for r in candidates:
-        if lookups <= 0 or usage["used"] + HUNTER_PER_LOOKUP > HUNTER_MONTHLY:
-            break
-        domain = r["email"].split("@")[-1]
+    waiting = [r for r in rows if r["status"] == "new" and r.get("named") != "yes"]
+    waiting.sort(key=lambda r: order.index(norm(r["company"])) if norm(r["company"]) in order else 999)
+    have_emails = {r["email"].lower() for r in rows if r.get("named") == "yes"}
+    lookups = HUNTER_DAILY_LOOKUPS if HUNTER_KEY else 0
+    for r in waiting:
         kind = r["type"] or "brand"
-        usage["tried"].append(norm(r["company"]))
-        lookups -= 1
-        try:
-            res = hunter_get({"domain": domain, "type": "personal", "department": "marketing,communication",
-                              "limit": HUNTER_PER_LOOKUP})
-            people = (res.get("data") or {}).get("emails") or []
-            usage["used"] += len(people)
-            people = [p for p in people if p.get("value") and title_score(p.get("position"), kind) > 0]
-            people.sort(key=lambda p: (title_score(p.get("position"), kind), p.get("confidence") or 0), reverse=True)
-            if not people:
-                continue
-            best = people[0]
-            em = best["value"].lower()
-            name = " ".join(x for x in [best.get("first_name"), best.get("last_name")] if x)
-            title = best.get("position") or ""
-            if valid_email(em) and em not in have_emails and (best.get("confidence") or 0) >= 70:
-                if r["status"] == "new":
-                    r["notes"] = (r["notes"] + f" generic inbox was {r['email']}").strip()
-                    r.update({"email": em, "contact_name": name, "role": title})
+        domain = row_domain(r)
+        if lookups > 0 and domain and usage["used"] < HUNTER_MONTHLY:
+            lookups -= 1
+            try:
+                if r["contact_name"] and len(r["contact_name"].split()) >= 2:
+                    first, last = r["contact_name"].split()[0], r["contact_name"].split()[-1]
+                    d = (hunter_get("email-finder", {"domain": domain, "first_name": first, "last_name": last})
+                         .get("data") or {})
+                    usage["used"] += 1
+                    em, score = (d.get("email") or "").lower(), d.get("score") or 0
                 else:
-                    rows.append({k: "" for k in FIELDS} | {
-                        "company": r["company"], "type": kind, "email": em, "contact_name": name, "role": title,
-                        "source_url": "hunter", "hook": r["hook"], "status": "new", "added_at": now_iso(),
-                        "followups": "0", "notes": "named contact"})
-                have_emails.add(em)
-                LOG["named"] = LOG.get("named", 0) + 1
-            elif best.get("linkedin"):
-                LOG_LINKEDIN.append({"company": r["company"], "name": name, "title": title,
-                                     "url": best["linkedin"]})
-        except urllib.error.HTTPError as e:
-            LOG["errors"].append(f"Hunter lookup for {r['company']} failed: HTTP {e.code}")
-            if e.code in (401, 403, 429, 402):
-                break
-        except Exception as e:
-            LOG["errors"].append(f"Hunter lookup for {r['company']} failed: {e}")
+                    res = hunter_get("domain-search", {"domain": domain, "type": "personal",
+                                                       "department": "marketing,communication",
+                                                       "limit": HUNTER_PER_LOOKUP})
+                    people = (res.get("data") or {}).get("emails") or []
+                    usage["used"] += len(people)
+                    people = [p for p in people if p.get("value") and title_score(p.get("position"), kind) > 0]
+                    people.sort(key=lambda p: (title_score(p.get("position"), kind), p.get("confidence") or 0), reverse=True)
+                    em, score = "", 0
+                    if people:
+                        b = people[0]
+                        em, score = b["value"].lower(), b.get("confidence") or 0
+                        r["contact_name"] = " ".join(x for x in [b.get("first_name"), b.get("last_name")] if x)
+                        r["role"] = b.get("position") or r["role"]
+                        r["person_url"] = b.get("linkedin") or r["person_url"]
+                if em and score >= 70 and valid_email(em) and em not in have_emails:
+                    if r["email"] and r["email"] != em:
+                        r["notes"] = (r["notes"] + f" generic inbox was {r['email']}").strip()
+                    r.update({"email": em, "named": "yes"})
+                    have_emails.add(em)
+                    LOG["named"] = LOG.get("named", 0) + 1
+                    continue
+            except urllib.error.HTTPError as e:
+                LOG["errors"].append(f"Hunter lookup for {r['company']} failed: HTTP {e.code}")
+                if e.code in (401, 402, 403, 429):
+                    lookups = 0
+                continue
+            except Exception as e:
+                LOG["errors"].append(f"Hunter lookup for {r['company']} failed: {e}")
+                continue
+            # looked up, no reliable email: hand over the person for LinkedIn instead
+            if r["person_url"] and r["contact_name"]:
+                r["status"] = "linkedin"
+                LOG_LINKEDIN.append({"company": r["company"], "name": r["contact_name"], "title": r["role"],
+                                     "url": r["person_url"]})
+            else:
+                r["status"] = "no_person"
+        elif not HUNTER_KEY and r["person_url"] and r["contact_name"] and "li-shown" not in r["notes"] \
+                and len(LOG_LINKEDIN) < 5:
+            # no email finder yet: share them for LinkedIn now, but keep them queued for an email later
+            r["notes"] = (r["notes"] + " li-shown").strip()
+            LOG_LINKEDIN.append({"company": r["company"], "name": r["contact_name"], "title": r["role"],
+                                 "url": r["person_url"]})
     searched["_hunter"] = usage
 
 
@@ -622,13 +649,16 @@ def parse_email(out):
 
 
 def send_pitches(rows, limit):
-    queue = [r for r in rows if r["status"] == "new"][:limit]
+    if TEST_MODE:   # preview: show pitches for researched people even before their email is found
+        queue = [r for r in rows if r["status"] == "new" and r["contact_name"]][:limit]
+    else:
+        queue = [r for r in rows if r["status"] == "new" and r.get("named") == "yes" and r["email"]][:limit]
     for r in queue:
         try:
             subject, body = write_pitch(r)
             if TEST_MODE:
                 TEST_PITCHES.append(f"===== TEST PITCH -> {r['company']} <{r['email']}>\nSUBJECT: {subject}\n{body}\n")
-                send_email(GMAIL_USER, f"[TEST -> {r['company']} <{r['email']}>] {subject}", body)
+                send_email(GMAIL_USER, f"[TEST -> {r['contact_name']} at {r['company']} <{r['email'] or 'email pending'}>] {subject}", body)
                 LOG["sent"].append(r | {"subject": subject})
                 continue
             mid = send_email(r["email"], subject, body)
@@ -675,7 +705,11 @@ def report(rows):
         lines.append(f"Said no: {', '.join(x['row']['company'] for x in closed)}")
     if LOG["bounced"]:
         lines.append(f"Bounced (will find new contacts): {', '.join(r['company'] for r in LOG['bounced'])}")
-    lines.append(f"New contacts found: {LOG['found']}")
+    lines.append(f"New people researched: {LOG['found']}")
+    waiting = len([r for r in rows if r["status"] == "new" and r.get("named") != "yes"])
+    if waiting:
+        lines.append(f"Researched, waiting for their work email: {waiting}"
+                     + ("" if HUNTER_KEY else " (add the HUNTER_API_KEY secret to unlock these)"))
     if LOG.get("named"):
         lines.append(f"Named decision-makers found (influencer/partnerships people): {LOG['named']}")
     if LOG_LINKEDIN:
@@ -717,8 +751,8 @@ def main():
 
     limit = 3 if TEST_MODE else int(PROFILE.get("daily_new_pitches", 25))
     waiting = len([r for r in rows if r["status"] == "new"])
-    if waiting < limit:
-        discover(rows, searched, limit - waiting)
+    if waiting < PIPELINE_TARGET:
+        discover(rows, searched, PIPELINE_TARGET - waiting)
         save_contacts(rows)
         save_searched(searched)
 
