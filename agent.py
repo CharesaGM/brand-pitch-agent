@@ -608,7 +608,8 @@ def write_pitch(r):
         "5. The offer as 2 bullets, worded as in 'offer'.\n"
         "6. 'Two recent lip tutorials:' then both sample links on their own lines.\n"
         f"7. One short line saying she'd love to be part of their upcoming {SEASON} campaigns.\n"
-        "8. Close: happy to share her rate card, ask who the best person is for creator partnerships.\n"
+        "8. Close: happy to share her rate card. If writing to a named person, ask if they'd be open to a quick chat "
+        "(never ask them who the right person is). Only if writing to a team inbox, ask who the best person is.\n"
         "9. The signature exactly as given.")
     user = (
         f"Company: {r['company']} ({r['type']})\nContact name: {r['contact_name'] or 'unknown'}\n"
