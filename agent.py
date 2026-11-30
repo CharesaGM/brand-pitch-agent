@@ -4,7 +4,7 @@ Finds published creator/PR contacts at beauty brands and influencer agencies,
 sends personalised pitches from Gmail, follows up, replies with rates when asked,
 and emails a daily report.
 """
-import os, io, re, csv, json, urllib.request, urllib.error, ssl, time, random, smtplib, imaplib, email
+import os, io, re, csv, json, urllib.request, urllib.error, urllib.parse, ssl, time, random, smtplib, imaplib, email
 from email.message import EmailMessage
 from email.utils import make_msgid, formatdate, parseaddr
 from email.header import decode_header, make_header
@@ -67,9 +67,10 @@ SEASON = {11: "Christmas and New Year", 12: "New Year and Valentine's", 1: "Vale
           2: "spring", 3: "spring and summer", 4: "summer", 5: "summer", 6: "summer and back-to-school",
           7: "back-to-school and autumn", 8: "autumn", 9: "autumn and Christmas", 10: "Christmas and party-season"
           }[datetime.now(timezone.utc).month]
-APOLLO_KEY = os.environ.get("APOLLO_API_KEY", "").strip()
-APOLLO_DAILY = 3          # free plan = 75 email credits a month, about 3 a weekday
-APOLLO_MONTHLY = 75
+HUNTER_KEY = os.environ.get("HUNTER_API_KEY", "").strip()
+HUNTER_DAILY_LOOKUPS = 2   # free plan = 50 credits a month (1 credit per email revealed)
+HUNTER_MONTHLY = 50
+HUNTER_PER_LOOKUP = 4      # max emails revealed per company
 LOG_LINKEDIN = []
 LOG = {"sent": [], "followups": [], "replies": [], "bounced": [], "rate_cards": [],
        "found": 0, "errors": []}
@@ -462,44 +463,39 @@ def discover(rows, searched, needed):
 
 
 
-# ---------------- 3b. named contacts (LinkedIn-style search via Apollo) ----------------
+# ---------------- 3b. named contacts (the LinkedIn method, via Hunter) ----------------
 # Same method talent managers use: find the actual influencer / partnerships person at the
-# brand (filtered by job title and country), then unlock their work email.
+# brand by job title, and get their work email - instead of the generic hello@ inbox.
 BRAND_TITLES = ["influencer marketing", "influencer", "creator partnerships", "creator marketing",
-                "brand partnerships", "partnerships manager", "social media manager", "PR manager",
-                "communications manager", "community manager"]
+                "brand partnerships", "partnerships manager", "social media manager", "pr manager",
+                "communications manager", "community manager", "pr ", "social"]
 AGENCY_TITLES = ["influencer", "talent", "creator partnerships", "account manager",
-                 "campaign manager", "account director", "social media"]
+                 "campaign manager", "account director", "social media", "partnerships"]
 
 
-def apollo_post(path, payload):
-    req = urllib.request.Request(
-        "https://api.apollo.io/api/v1/" + path, data=json.dumps(payload).encode(),
-        headers={"x-api-key": APOLLO_KEY, "Content-Type": "application/json",
-                 "Cache-Control": "no-cache", "accept": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=40) as resp:
+def hunter_get(params):
+    q = urllib.parse.urlencode(params | {"api_key": HUNTER_KEY})
+    with urllib.request.urlopen("https://api.hunter.io/v2/domain-search?" + q, timeout=40) as resp:
         return json.loads(resp.read().decode() or "{}")
 
 
 def title_score(title, kind):
-    t = (title or "").lower()
+    t = (title or "").lower() + " "
     order = AGENCY_TITLES if kind == "agency" else BRAND_TITLES
     for i, key in enumerate(order):
-        if key.lower() in t:
-            return len(order) - i + (2 if "manager" in t or "lead" in t or "head" in t else 0)
+        if key in t:
+            return len(order) - i + (2 if any(w in t for w in ("manager", "lead", "head", "director")) else 0)
     return 0
 
 
 def find_named_contacts(rows, searched):
-    if not APOLLO_KEY:
+    if not HUNTER_KEY:
         return
     month = NOW.strftime("%Y-%m")
-    usage = searched.get("_apollo", {})
+    usage = searched.get("_hunter", {})
     if usage.get("month") != month:
         usage = {"month": month, "used": 0, "tried": []}
-    budget = min(APOLLO_DAILY, APOLLO_MONTHLY - usage["used"])
-    if budget <= 0:
-        return
+    lookups = HUNTER_DAILY_LOOKUPS
     order = [norm(c) for c in PROFILE["targets"]["brands"] + PROFILE["targets"]["agencies"]]
     named = {norm(r["company"]) for r in rows if r["contact_name"]}
     candidates = [r for r in rows if not r["contact_name"] and r["status"] in ("new", "sent", "followup1", "followup2")
@@ -508,54 +504,46 @@ def find_named_contacts(rows, searched):
     candidates.sort(key=lambda r: order.index(norm(r["company"])) if norm(r["company"]) in order else 999)
     have_emails = {r["email"].lower() for r in rows}
     for r in candidates:
-        if budget <= 0:
+        if lookups <= 0 or usage["used"] + HUNTER_PER_LOOKUP > HUNTER_MONTHLY:
             break
         domain = r["email"].split("@")[-1]
         kind = r["type"] or "brand"
         usage["tried"].append(norm(r["company"]))
+        lookups -= 1
         try:
-            people = []
-            for locs in (["United Kingdom"], ["United States"]):
-                res = apollo_post("mixed_people/api_search", {
-                    "q_organization_domains_list": [domain], "person_titles": AGENCY_TITLES if kind == "agency" else BRAND_TITLES,
-                    "person_locations": locs, "per_page": 25, "page": 1})
-                people = res.get("people") or res.get("contacts") or []
-                if people:
-                    break
-            people = sorted(people, key=lambda p: title_score(p.get("title"), kind), reverse=True)
-            if not people or title_score(people[0].get("title"), kind) == 0:
+            res = hunter_get({"domain": domain, "type": "personal", "department": "marketing,communication",
+                              "limit": HUNTER_PER_LOOKUP})
+            people = (res.get("data") or {}).get("emails") or []
+            usage["used"] += len(people)
+            people = [p for p in people if p.get("value") and title_score(p.get("position"), kind) > 0]
+            people.sort(key=lambda p: (title_score(p.get("position"), kind), p.get("confidence") or 0), reverse=True)
+            if not people:
                 continue
             best = people[0]
-            match = apollo_post("people/match", {"id": best.get("id"), "reveal_personal_emails": False})
-            budget -= 1
-            usage["used"] += 1
-            person = match.get("person") or {}
-            em = (person.get("email") or "").lower()
-            name = person.get("name") or " ".join(x for x in [person.get("first_name"), person.get("last_name")] if x)
-            title = person.get("title") or best.get("title") or ""
-            if em and valid_email(em) and "not_unlocked" not in em and em not in have_emails \
-                    and person.get("email_status") not in ("unavailable",):
-                hook = r["hook"]
+            em = best["value"].lower()
+            name = " ".join(x for x in [best.get("first_name"), best.get("last_name")] if x)
+            title = best.get("position") or ""
+            if valid_email(em) and em not in have_emails and (best.get("confidence") or 0) >= 70:
                 if r["status"] == "new":
                     r["notes"] = (r["notes"] + f" generic inbox was {r['email']}").strip()
                     r.update({"email": em, "contact_name": name, "role": title})
                 else:
                     rows.append({k: "" for k in FIELDS} | {
                         "company": r["company"], "type": kind, "email": em, "contact_name": name, "role": title,
-                        "source_url": "apollo", "hook": hook, "status": "new", "added_at": now_iso(),
+                        "source_url": "hunter", "hook": r["hook"], "status": "new", "added_at": now_iso(),
                         "followups": "0", "notes": "named contact"})
                 have_emails.add(em)
                 LOG["named"] = LOG.get("named", 0) + 1
-            elif person.get("linkedin_url"):
+            elif best.get("linkedin"):
                 LOG_LINKEDIN.append({"company": r["company"], "name": name, "title": title,
-                                     "url": person["linkedin_url"]})
+                                     "url": best["linkedin"]})
         except urllib.error.HTTPError as e:
-            LOG["errors"].append(f"Apollo lookup for {r['company']} failed: HTTP {e.code}")
-            if e.code in (401, 403, 422, 429):
+            LOG["errors"].append(f"Hunter lookup for {r['company']} failed: HTTP {e.code}")
+            if e.code in (401, 403, 429, 402):
                 break
         except Exception as e:
-            LOG["errors"].append(f"Apollo lookup for {r['company']} failed: {e}")
-    searched["_apollo"] = usage
+            LOG["errors"].append(f"Hunter lookup for {r['company']} failed: {e}")
+    searched["_hunter"] = usage
 
 
 def linkedin_note(item):
