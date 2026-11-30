@@ -1,0 +1,613 @@
+"""
+brand-pitch-agent
+Finds published creator/PR contacts at beauty brands and influencer agencies,
+sends personalised pitches from Gmail, follows up, replies with rates when asked,
+and emails a daily report.
+"""
+import os, io, re, csv, json, ssl, time, random, smtplib, imaplib, email
+from email.message import EmailMessage
+from email.utils import make_msgid, formatdate, parseaddr
+from email.header import decode_header, make_header
+from datetime import datetime, timezone, timedelta
+
+import anthropic
+from cryptography.fernet import Fernet
+
+# ---------------- encrypted storage ----------------
+# Everything private (profile, rates, contacts, replies) is stored encrypted so the
+# repo can be public. The key lives only in the STATE_KEY secret.
+_KEY = os.environ.get("STATE_KEY", "").strip()
+if not _KEY:
+    raise SystemExit("STATE_KEY secret is missing - add it in Settings > Secrets and variables > Actions")
+FERNET = Fernet(_KEY.encode())
+
+
+def read_private(enc_name, plain_name=None):
+    if os.path.exists(enc_name):
+        return FERNET.decrypt(open(enc_name, "rb").read()).decode("utf-8")
+    if plain_name and os.path.exists(plain_name):
+        return open(plain_name, encoding="utf-8").read()
+    return None
+
+
+def write_private(enc_name, text, plain_name=None):
+    open(enc_name, "wb").write(FERNET.encrypt(text.encode("utf-8")))
+    if plain_name and os.path.exists(plain_name):
+        os.remove(plain_name)
+
+
+# ---------------- settings ----------------
+PROFILE = json.loads(read_private("profile.enc", "profile.json"))
+GMAIL_USER = PROFILE["email"]
+GMAIL_PW = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "").strip()
+TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
+
+CONTACTS_FILE = "contacts.enc"
+SEARCHED_FILE = "searched.enc"
+FIELDS = ["company", "type", "email", "contact_name", "role", "source_url", "hook",
+          "status", "added_at", "sent_at", "subject", "message_ids", "followups",
+          "last_sent_at", "reply_category", "reply_summary", "notes"]
+
+WRITER_MODELS = ["claude-sonnet-5-5", "claude-sonnet-4-5"]
+FAST_MODELS = ["claude-haiku-5-5", "claude-haiku-4-5"]
+WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 10}
+
+BAD_LOCALPARTS = ["noreply", "no-reply", "donotreply", "careers", "jobs", "recruit",
+                  "privacy", "legal", "investor", "ir@", "support", "customercare",
+                  "customerservice", "customer.service", "orders", "returns", "help@",
+                  "unsubscribe", "webmaster", "abuse", "dpo", "gdpr"]
+FREEMAIL = ["gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "yahoo.com",
+            "icloud.com", "aol.com", "live.com", "me.com"]
+ACTIVE = ["sent", "followup1", "followup2"]
+
+client = anthropic.Anthropic()
+NOW = datetime.now(timezone.utc)
+TEST_PITCHES = []
+LOG = {"sent": [], "followups": [], "replies": [], "bounced": [], "rate_cards": [],
+       "found": 0, "errors": []}
+
+
+# ---------------- helpers ----------------
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s):
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def load_contacts():
+    text = read_private(CONTACTS_FILE, "contacts.csv")
+    if not text:
+        return []
+    rows = list(csv.DictReader(io.StringIO(text)))
+    for r in rows:
+        for k in FIELDS:
+            r.setdefault(k, "")
+    return rows
+
+
+def save_contacts(rows):
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=FIELDS, extrasaction="ignore")
+    w.writeheader()
+    w.writerows(rows)
+    write_private(CONTACTS_FILE, buf.getvalue(), "contacts.csv")
+
+
+def load_searched():
+    text = read_private(SEARCHED_FILE, "searched.json")
+    return json.loads(text) if text else {}
+
+
+def save_searched(d):
+    write_private(SEARCHED_FILE, json.dumps(d, indent=1), "searched.json")
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def claude(models, messages, system=None, max_tokens=2000, tools=None):
+    last = None
+    for m in models:
+        try:
+            msgs = list(messages)
+            texts = []
+            for _ in range(5):
+                kw = dict(model=m, max_tokens=max_tokens, messages=msgs)
+                if system:
+                    kw["system"] = system
+                if tools:
+                    kw["tools"] = tools
+                r = client.messages.create(**kw)
+                texts = [b.text for b in r.content if getattr(b, "type", "") == "text"]
+                if r.stop_reason == "pause_turn":
+                    msgs = msgs + [{"role": "assistant", "content": r.content}]
+                    continue
+                break
+            return "\n".join(texts)
+        except anthropic.NotFoundError as e:
+            last = e
+            continue
+    raise last
+
+
+def extract_json(text):
+    text = text or ""
+    m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if m:
+        text = m.group(1)
+    starts = [i for i in (text.find("["), text.find("{")) if i != -1]
+    if not starts:
+        return None
+    start = min(starts)
+    end = max(text.rfind("]"), text.rfind("}"))
+    try:
+        return json.loads(text[start:end + 1], strict=False)
+    except Exception:
+        return None
+
+
+def valid_email(e):
+    e = (e or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", e):
+        return False
+    return not any(b in e for b in BAD_LOCALPARTS)
+
+
+def is_premium(company):
+    c = norm(company)
+    return any(norm(p) in c or c in norm(p) for p in PROFILE.get("premium_brands", []))
+
+
+# ---------------- email ----------------
+def send_email(to, subject, body, reply_to_ids=None):
+    msg = EmailMessage()
+    msg["From"] = f'{PROFILE["name"]} <{GMAIL_USER}>'
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    mid = make_msgid(domain="gmail.com")
+    msg["Message-ID"] = mid
+    if reply_to_ids:
+        msg["In-Reply-To"] = reply_to_ids[-1]
+        msg["References"] = " ".join(reply_to_ids)
+    msg.set_content(body)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context()) as s:
+        s.login(GMAIL_USER, GMAIL_PW)
+        s.send_message(msg)
+    return mid
+
+
+def human_pause():
+    if not TEST_MODE:
+        time.sleep(random.randint(20, 50))
+
+
+def dec(h):
+    try:
+        return str(make_header(decode_header(h or "")))
+    except Exception:
+        return h or ""
+
+
+def body_text(msg):
+    def clean_html(t):
+        t = re.sub(r"(?is)<(script|style).*?</\1>", " ", t)
+        return re.sub(r"<[^>]+>", " ", t)
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain" and "attachment" not in str(part.get("Content-Disposition", "")):
+                p = part.get_payload(decode=True) or b""
+                return p.decode(part.get_content_charset() or "utf-8", "ignore")
+        for part in msg.walk():
+            if part.get_content_type() == "text/html":
+                p = part.get_payload(decode=True) or b""
+                return clean_html(p.decode(part.get_content_charset() or "utf-8", "ignore"))
+        return ""
+    p = msg.get_payload(decode=True) or b""
+    t = p.decode(msg.get_content_charset() or "utf-8", "ignore")
+    return clean_html(t) if msg.get_content_type() == "text/html" else t
+
+
+def strip_quoted(t):
+    out = []
+    for line in t.splitlines():
+        if re.match(r"^\s*On .+wrote:\s*$", line) or line.strip().startswith(">") \
+                or line.strip().startswith("From:") and out:
+            break
+        out.append(line)
+    return "\n".join(out).strip()[:3000]
+
+
+def imap_date(dt):
+    return dt.strftime("%d-%b-%Y")
+
+
+# ---------------- 1. replies + bounces ----------------
+def check_inbox(rows):
+    active = [r for r in rows if r["status"] in ACTIVE]
+    if not active:
+        return
+    M = imaplib.IMAP4_SSL("imap.gmail.com")
+    M.login(GMAIL_USER, GMAIL_PW)
+    M.select("INBOX")
+
+    # bounces
+    oldest = min((parse_iso(r["sent_at"]) or NOW) for r in active) - timedelta(days=1)
+    typ, data = M.search(None, f'(SINCE {imap_date(oldest)} FROM "mailer-daemon")')
+    for num in (data[0].split() if data and data[0] else [])[-60:]:
+        typ, msgdata = M.fetch(num, "(RFC822)")
+        msg = email.message_from_bytes(msgdata[0][1])
+        txt = body_text(msg).lower()
+        for r in active:
+            if r["status"] in ACTIVE and r["email"].lower() in txt:
+                r["status"] = "bounced"
+                r["notes"] = "bounced"
+                LOG["bounced"].append(r)
+
+    # replies
+    for r in active:
+        if r["status"] not in ACTIVE:
+            continue
+        addr = r["email"].lower()
+        domain = addr.split("@")[1]
+        since = imap_date((parse_iso(r["sent_at"]) or NOW) - timedelta(days=1))
+        who = addr if domain in FREEMAIL else domain
+        typ, data = M.search(None, f'(SINCE {since} FROM "{who}")')
+        nums = data[0].split() if data and data[0] else []
+        our_ids = r["message_ids"].split()
+        for num in reversed(nums[-15:]):
+            typ, msgdata = M.fetch(num, "(RFC822)")
+            msg = email.message_from_bytes(msgdata[0][1])
+            frm = parseaddr(msg.get("From", ""))[1].lower()
+            refs = (msg.get("In-Reply-To", "") + " " + msg.get("References", ""))
+            subj = dec(msg.get("Subject", ""))
+            threaded = any(i in refs for i in our_ids)
+            same_person_reply = frm == addr and subj.lower().startswith(("re:", "aw:", "fw:", "fwd:"))
+            if not (threaded or same_person_reply):
+                continue
+            handle_reply(r, msg, frm, subj)
+            break
+    M.logout()
+
+
+def handle_reply(r, msg, frm, subj):
+    text = strip_quoted(body_text(msg))
+    prompt = (
+        "A creator sent a pitch email to a beauty brand/agency. Classify their reply.\n"
+        "Categories: rates_request (asks for rates, rate card, media kit, pricing or availability), "
+        "interested (positive but wants something else e.g. a call, brief, address for products), "
+        "not_interested, out_of_office, other.\n"
+        "Also pull out what they are offering or asking for (use null if not mentioned).\n"
+        "Return ONLY JSON: {\"category\": \"...\", \"summary\": \"one sentence\", "
+        "\"their_budget_gbp\": number or null, \"deliverables\": \"...\" or null, "
+        "\"usage_rights\": \"...\" or null, \"exclusivity\": \"...\" or null, \"deadline\": \"...\" or null}\n\n"
+        f"From: {frm}\nSubject: {subj}\n\n{text}")
+    res = extract_json(claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=300)) or {}
+    cat = res.get("category", "other")
+    if cat == "out_of_office":
+        return
+    r["reply_category"] = cat
+    r["reply_summary"] = res.get("summary", "")
+    r["status"] = "closed" if cat == "not_interested" else "replied"
+    offer = []
+    if res.get("their_budget_gbp"):
+        offer.append(f"budget: £{res['their_budget_gbp']}")
+    for k in ("deliverables", "usage_rights", "exclusivity", "deadline"):
+        if res.get(k):
+            offer.append(f"{k.replace('_', ' ')}: {res[k]}")
+    LOG["replies"].append({"row": r, "from": frm, "text": text[:600], "offer": "; ".join(offer)})
+
+    if cat == "rates_request":
+        try:
+            body = write_rate_reply(r, text, res.get("their_budget_gbp"))
+            their_id = msg.get("Message-ID", "").strip()
+            ids = r["message_ids"].split() + ([their_id] if their_id else [])
+            s = subj if subj.lower().startswith("re:") else "Re: " + subj
+            send_email(frm, s, body, reply_to_ids=ids)
+            r["notes"] = "rate card sent " + now_iso()
+            LOG["rate_cards"].append(r)
+        except Exception as e:
+            LOG["errors"].append(f"Rate reply to {frm} failed: {e}")
+
+
+def write_rate_reply(r, their_text, their_budget):
+    premium = is_premium(r["company"])
+    system = (
+        "You write short, warm, confident email replies for a creator, in British English, plain text, no markdown. "
+        "Never invent stats. Never quote below the minimum rates. Follow every rule in writing_rules strictly.\n\n"
+        f"CREATOR PROFILE:\n{json.dumps(PROFILE, indent=1)}")
+    user = (
+        f"{r['company']} ({r['type']}) replied to her pitch asking about rates. Their message:\n---\n{their_text}\n---\n"
+        f"Premium brand: {premium}. Budget they mentioned (GBP): {their_budget}.\n"
+        "Write her reply: thank them, give the rate card (UGC video, Instagram Reel, TikTok video) following rate_rules exactly, "
+        "making clear each rate is per single video, and add the rate_card_extras sentence. "
+        "STRICT: do NOT agree to, accept or confirm any deal, number of videos, usage rights, exclusivity, "
+        "deadline, contract or payment terms, even if they propose them. Instead ask them to send over the brief "
+        "(deliverables, timings, usage and exclusivity) and say Charesa will review it and confirm personally. "
+        "Under 150 words. "
+        "End with the signature exactly as given. Return only the email body.")
+    return claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=800).strip()
+
+
+# ---------------- 2. follow-ups ----------------
+def do_followups(rows):
+    d1, d2 = PROFILE.get("followup_after_days", [5, 10])
+    for r in rows:
+        sent = parse_iso(r["sent_at"])
+        if not sent:
+            continue
+        age = (NOW - sent).days
+        n = int(r["followups"] or 0)
+        if r["status"] == "followup2" and age >= d2 + 7:
+            r["status"] = "no_reply"
+            continue
+        if not ((r["status"] == "sent" and n == 0 and age >= d1) or
+                (r["status"] == "followup1" and n == 1 and age >= d2)):
+            continue
+        try:
+            body = write_followup(r, n + 1)
+            ids = r["message_ids"].split()
+            subj = r["subject"] if r["subject"].lower().startswith("re:") else "Re: " + r["subject"]
+            mid = send_email(r["email"], subj, body, reply_to_ids=ids)
+            r["message_ids"] = (r["message_ids"] + " " + mid).strip()
+            r["followups"] = str(n + 1)
+            r["status"] = f"followup{n + 1}"
+            r["last_sent_at"] = now_iso()
+            LOG["followups"].append(r)
+            human_pause()
+        except Exception as e:
+            LOG["errors"].append(f"Follow-up to {r['email']} failed: {e}")
+            if "smtp" in str(type(e)).lower():
+                break
+
+
+def write_followup(r, n):
+    system = (
+        "You write short follow-up emails for a creator, British English, plain text, no markdown. "
+        "Never invent stats or claim she used a product unless listed in brands_already_used_on_camera. "
+        "Follow every rule in writing_rules strictly.\n\n"
+        f"CREATOR PROFILE:\n{json.dumps(PROFILE, indent=1)}")
+    extra = ("Add one fresh angle, e.g. the 2.2M viewers in 28 days or offering a quick test video."
+             if n == 1 else
+             "Keep it very short and gracious, and end with: 'If now isn't the right time, no worries - I won't keep nudging.'")
+    user = (
+        f"Write follow-up #{n} to {r['contact_name'] or r['company'] + ' team'} at {r['company']} ({r['type']}). "
+        f"Original subject: {r['subject']}. Context: {r['hook']}. 2-4 sentences. {extra} "
+        "Include one sample link. End with the signature exactly as given. Return only the email body.")
+    return claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=500).strip()
+
+
+# ---------------- 3. find contacts ----------------
+def discover(rows, searched, needed):
+    have_companies = {norm(r["company"]) for r in rows if r["status"] != "bounced"}
+    have_emails = {r["email"].lower() for r in rows}
+    cutoff = NOW - timedelta(days=30)
+
+    def fresh(c):
+        t = parse_iso(searched.get(norm(c), ""))
+        return norm(c) not in have_companies and (t is None or t < cutoff)
+
+    brands = [c for c in PROFILE["targets"]["brands"] if fresh(c)]
+    agencies = [c for c in PROFILE["targets"]["agencies"] if fresh(c)]
+    added = 0
+    rounds = 0
+    while added < needed and rounds < 4:
+        rounds += 1
+        batch_b, brands = brands[:7], brands[7:]
+        batch_a, agencies = agencies[:4], agencies[4:]
+        batch = [(c, "brand") for c in batch_b] + [(c, "agency") for c in batch_a]
+        open_search = not batch
+        listing = "\n".join(f"- {c} ({t})" for c, t in batch) if batch else \
+            "(Target list used up.) Choose new UK or US beauty/makeup brands that work with creators, and influencer " \
+            "agencies with beauty clients. Avoid these companies: " + ", ".join(sorted(have_companies))[:3000]
+        prompt = (
+            "Find published email addresses for creator partnerships at the companies below, for a London-based "
+            "beauty/lifestyle creator who wants to pitch for UGC and sponsored content.\n"
+            "Best: influencer, creator, partnerships, collabs or social team emails. Next best: PR/press emails. "
+            "Acceptable: a general hello@/info@ only if nothing better is published.\n"
+            "STRICT RULE: only include an email you actually saw written on a web page in your search results. "
+            "Never guess or build an email from a pattern. Skip a company if you find nothing.\n"
+            "Max one email per company. Also give a one-line 'hook': for a brand, 1-2 specific current lip or "
+            "complexion products; for an agency, 1-2 beauty brands they have run creator campaigns for. "
+            "The hook must be plain facts only (e.g. 'Lip Shift lip liners; Glow Reviver lip oil'), with no commentary "
+            "about your search. Use an empty string if you found nothing.\n\n"
+            f"Companies:\n{listing}\n\n"
+            "Return ONLY a JSON array: [{\"company\": \"\", \"type\": \"brand|agency\", \"email\": \"\", "
+            "\"contact_name\": \"\", \"role\": \"\", \"source_url\": \"\", \"hook\": \"\"}]")
+        try:
+            text = claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=4000, tools=[WEB_SEARCH])
+        except Exception as e:
+            LOG["errors"].append(f"Contact search failed: {e}")
+            break
+        found = extract_json(text) or []
+        for c, _ in batch:
+            searched[norm(c)] = now_iso()
+        for f in found if isinstance(found, list) else []:
+            em = (f.get("email") or "").strip().lower()
+            comp = (f.get("company") or "").strip()
+            if not comp or not valid_email(em) or em in have_emails or norm(comp) in have_companies:
+                continue
+            if not (f.get("source_url") or "").startswith("http"):
+                continue
+            rows.append({k: "" for k in FIELDS} | {
+                "company": comp, "type": f.get("type") or "brand", "email": em,
+                "contact_name": f.get("contact_name") or "", "role": f.get("role") or "",
+                "source_url": f["source_url"], "hook": f.get("hook") or "",
+                "status": "new", "added_at": now_iso(), "followups": "0"})
+            have_emails.add(em)
+            have_companies.add(norm(comp))
+            searched[norm(comp)] = now_iso()
+            added += 1
+        if open_search and not found:
+            break
+    LOG["found"] += added
+
+
+# ---------------- 4. pitches ----------------
+def write_pitch(r):
+    used = PROFILE.get("brands_already_used_on_camera", {})
+    used_line = next((v for k, v in used.items() if norm(k) in norm(r["company"]) or norm(r["company"]) in norm(k)), "")
+    system = (
+        "You write cold pitch emails for a creator. British English, plain text, no markdown, bullets as '•'. "
+        "Confident, warm, specific, never grovelling. Under 180 words in the body.\n"
+        "RULES: use the stats in proof_points exactly - never invent or round up numbers. "
+        "Only say she has used a brand's products if a 'used on camera' note is given below. "
+        "Never mention prices in this first email. Never use em dashes. "
+        "Follow every rule in writing_rules strictly.\n\n"
+        f"CREATOR PROFILE:\n{json.dumps(PROFILE, indent=1)}\n\n"
+        "STRUCTURE (adapt the wording to each company):\n"
+        "Subject: short and specific to the company, e.g. '12M-view creator: makeup tutorials for [Company]'. "
+        "The subject must not imply she has used their products unless they are in brands_already_used_on_camera.\n"
+        "1. Greeting: 'Hi [first name],' or 'Hi [Company] team,'\n"
+        "2. One line intro: London-based creator, TikTok + Instagram handles and follower counts.\n"
+        "3. The proof points as 3 bullets.\n"
+        "4. Brand: one or two sentences on why their products suit her makeup tutorials (use the used-on-camera note if given). "
+        "Agency: say she'd love to be considered for their beauty and lifestyle clients, naming 1-2 from the hook.\n"
+        "5. The offer as 2 bullets, worded as in 'offer'.\n"
+        "6. 'Two recent lip tutorials:' then both sample links on their own lines.\n"
+        "7. Close: happy to share her rate card, ask who the best person is for creator partnerships.\n"
+        "8. The signature exactly as given.")
+    user = (
+        f"Company: {r['company']} ({r['type']})\nContact name: {r['contact_name'] or 'unknown'}\n"
+        f"Role: {r['role'] or 'unknown'}\nHook/research: {r['hook']}\n"
+        f"Used on camera note: {used_line or 'NONE - do not claim she has used their products'}\n\n"
+        "Reply in exactly this format and nothing else:\nSUBJECT: <subject line>\nBODY:\n<email body>")
+    last_err = None
+    for _ in range(3):
+        out = claude(WRITER_MODELS, [{"role": "user", "content": user}], system=system, max_tokens=1200)
+        try:
+            return parse_email(out)
+        except ValueError as e:
+            last_err = e
+    raise last_err
+
+
+def parse_email(out):
+    out = (out or "").strip()
+    m = re.search(r"SUBJECT:\s*(.+?)\s*\n+\s*BODY:\s*\n?(.*)", out, re.S | re.I)
+    if m:
+        subject, body = m.group(1).strip().strip('"*'), m.group(2).strip()
+    else:
+        res = None
+        try:
+            start, end = out.find("{"), out.rfind("}")
+            res = json.loads(out[start:end + 1], strict=False)
+        except Exception:
+            pass
+        subject = (res or {}).get("subject", "")
+        body = (res or {}).get("body", "")
+    body = re.sub(r"^```\w*\s*|\s*```$", "", body).strip()
+    if not subject or len(body) < 80:
+        raise ValueError("pitch writer returned no usable email: " + out[:200].replace("\n", " "))
+    return subject, body
+
+
+def send_pitches(rows, limit):
+    queue = [r for r in rows if r["status"] == "new"][:limit]
+    for r in queue:
+        try:
+            subject, body = write_pitch(r)
+            if TEST_MODE:
+                TEST_PITCHES.append(f"===== TEST PITCH -> {r['company']} <{r['email']}>\nSUBJECT: {subject}\n{body}\n")
+                send_email(GMAIL_USER, f"[TEST -> {r['company']} <{r['email']}>] {subject}", body)
+                LOG["sent"].append(r | {"subject": subject})
+                continue
+            mid = send_email(r["email"], subject, body)
+            r.update({"status": "sent", "sent_at": now_iso(), "last_sent_at": now_iso(),
+                      "subject": subject, "message_ids": mid, "followups": "0"})
+            LOG["sent"].append(r)
+            human_pause()
+        except smtplib.SMTPException as e:
+            LOG["errors"].append(f"Gmail stopped sending ({e}). Will resume next run.")
+            break
+        except Exception as e:
+            LOG["errors"].append(f"Pitch to {r['email']} failed: {e}")
+
+
+# ---------------- 5. report ----------------
+def report(rows):
+    counts = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    hot = [x for x in LOG["replies"] if x["row"]["status"] == "replied"]
+    lines = []
+    if TEST_MODE:
+        lines.append("TEST RUN: pitches went to you only, nothing was sent to brands.\n")
+    if hot:
+        lines.append(f"🔥 HOT REPLIES ({len(hot)}): nothing has been agreed. These need you.")
+        for x in hot:
+            r = x["row"]
+            lines.append(f"\n• {r['company']} ({x['from']})")
+            lines.append(f"  What they said: {r['reply_summary']}")
+            if x.get("offer"):
+                lines.append(f"  Their offer: {x['offer']}")
+            if r in LOG["rate_cards"]:
+                lines.append("  Agent sent your rate card and asked for their brief. Nothing confirmed.")
+            lines.append(f"  Their message: {x['text'][:400]}")
+        lines.append("")
+    lines.append(f"Pitches sent today: {len(LOG['sent'])}")
+    for r in LOG["sent"]:
+        lines.append(f"  • {r['company']} - {r['email']}")
+    lines.append(f"Follow-ups sent: {len(LOG['followups'])}")
+    for r in LOG["followups"]:
+        lines.append(f"  • {r['company']} (follow-up {r['followups']})")
+    closed = [x for x in LOG["replies"] if x["row"]["status"] == "closed"]
+    if closed:
+        lines.append(f"Said no: {', '.join(x['row']['company'] for x in closed)}")
+    if LOG["bounced"]:
+        lines.append(f"Bounced (will find new contacts): {', '.join(r['company'] for r in LOG['bounced'])}")
+    lines.append(f"New contacts found: {LOG['found']}")
+    lines.append("")
+    lines.append("Pipeline: " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+    if LOG["errors"]:
+        lines.append("\nIssues:")
+        lines += [f"  • {e}" for e in LOG["errors"]]
+    subject = (f"Brand pitches {NOW:%a %d %b}: {len(LOG['sent'])} sent, "
+               f"{len(hot)} hot repl{'y' if len(hot) == 1 else 'ies'}")
+    if TEST_MODE:
+        subject = "[TEST] " + subject
+    send_email(PROFILE.get("report_to", GMAIL_USER), subject, "\n".join(lines))
+    # The repo is public, so the log only shows counts. Full details go to your inbox.
+    print(f"Done. Pitches: {len(LOG['sent'])}, follow-ups: {len(LOG['followups'])}, replies: {len(LOG['replies'])}, "
+          f"new contacts: {LOG['found']}, issues: {len(LOG['errors'])}")
+    if TEST_MODE and TEST_PITCHES:
+        write_private("test_pitches.enc", "\n".join(TEST_PITCHES))
+
+
+# ---------------- main ----------------
+def main():
+    rows = load_contacts()
+    searched = load_searched()
+    if not TEST_MODE:
+        try:
+            check_inbox(rows)
+        except Exception as e:
+            LOG["errors"].append(f"Inbox check failed: {e}")
+        # let bounced companies be searched again
+        for r in rows:
+            if r["status"] == "bounced":
+                searched.pop(norm(r["company"]), None)
+        do_followups(rows)
+        save_contacts(rows)
+
+    limit = 3 if TEST_MODE else int(PROFILE.get("daily_new_pitches", 25))
+    waiting = len([r for r in rows if r["status"] == "new"])
+    if waiting < limit:
+        discover(rows, searched, limit - waiting)
+        save_contacts(rows)
+        save_searched(searched)
+
+    send_pitches(rows, limit)
+    save_contacts(rows)
+    save_searched(searched)
+    report(rows)
+
+
+if __name__ == "__main__":
+    main()
