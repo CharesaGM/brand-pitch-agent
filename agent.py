@@ -68,10 +68,9 @@ SEASON = {11: "Christmas and New Year", 12: "New Year and Valentine's", 1: "Vale
           7: "back-to-school and autumn", 8: "autumn", 9: "autumn and Christmas", 10: "Christmas and party-season"
           }[datetime.now(timezone.utc).month]
 HUNTER_KEY = os.environ.get("HUNTER_API_KEY", "").strip()
-HUNTER_DAILY_LOOKUPS = 4   # free plan = 50 credits a month (1 credit per email found)
-HUNTER_MONTHLY = 50
-HUNTER_PER_LOOKUP = 3      # max emails revealed when searching a whole company
-PIPELINE_TARGET = 12       # keep this many researched people waiting for an email
+HUNTER_MAX_TRIES = 25      # lookups that find nothing are free, so try plenty
+HUNTER_PER_LOOKUP = 2      # max emails revealed when searching a whole company
+PIPELINE_TARGET = 25       # keep this many researched people waiting for an email
 LOG_LINKEDIN = []
 LOG = {"sent": [], "followups": [], "replies": [], "bounced": [], "rate_cards": [],
        "found": 0, "errors": []}
@@ -529,22 +528,45 @@ def row_domain(r):
     return "" if d in FREEMAIL else d
 
 
+def hunter_daily_budget():
+    """Spread every Hunter credit evenly over the weekdays left before the credits reset,
+    so the full allowance is used each month and never runs out early."""
+    acc = (hunter_get("account", {}).get("data") or {})
+    remaining = int(float(((acc.get("requests") or {}).get("credits") or {}).get("remaining") or 0))
+    try:
+        reset = datetime.strptime(acc.get("reset_date") or "", "%Y-%m-%d").date()
+    except ValueError:
+        reset = (NOW + timedelta(days=30)).date()
+    day, weekdays = NOW.date(), 0
+    while day < reset:
+        weekdays += day.weekday() < 5
+        day += timedelta(days=1)
+    weekdays = max(weekdays, 1)
+    return remaining, -(-remaining // weekdays)   # ceiling
+
+
 def find_named_contacts(rows, searched):
     """Get a real person's work email for each researched contact (the talent-manager method).
     Only rows with a named person's email ever get pitched."""
-    month = NOW.strftime("%Y-%m")
-    usage = searched.get("_hunter", {})
-    if usage.get("month") != month:
-        usage = {"month": month, "used": 0}
+    usage = {"used": 0}
+    budget = 0
+    if HUNTER_KEY:
+        try:
+            remaining, budget = hunter_daily_budget()
+            LOG["hunter"] = f"{remaining} credits left this cycle, today's target {budget}"
+        except Exception as e:
+            LOG["errors"].append(f"Hunter account check failed: {e}")
     order = [norm(c) for c in PROFILE["targets"]["brands"] + PROFILE["targets"]["agencies"]]
     waiting = [r for r in rows if r["status"] == "new" and r.get("named") != "yes"]
     waiting.sort(key=lambda r: order.index(norm(r["company"])) if norm(r["company"]) in order else 999)
     have_emails = {r["email"].lower() for r in rows if r.get("named") == "yes"}
-    lookups = HUNTER_DAILY_LOOKUPS if HUNTER_KEY else 0
+    lookups = HUNTER_MAX_TRIES if HUNTER_KEY and budget > 0 else 0
     for r in waiting:
         kind = r["type"] or "brand"
         domain = row_domain(r)
-        if lookups > 0 and domain and usage["used"] < HUNTER_MONTHLY:
+        if usage["used"] >= budget:
+            lookups = 0
+        if lookups > 0 and domain:
             lookups -= 1
             try:
                 if r["contact_name"] and len(r["contact_name"].split()) >= 2:
@@ -600,7 +622,7 @@ def find_named_contacts(rows, searched):
             r["notes"] = (r["notes"] + " li-shown").strip()
             LOG_LINKEDIN.append({"company": r["company"], "name": r["contact_name"], "title": r["role"],
                                  "url": r["person_url"]})
-    searched["_hunter"] = usage
+    LOG["named_credits"] = usage["used"]
 
 
 def linkedin_note(item):
@@ -741,6 +763,8 @@ def report(rows):
     if waiting:
         lines.append(f"Researched, waiting for their work email: {waiting}"
                      + ("" if HUNTER_KEY else " (add the HUNTER_API_KEY secret to unlock these)"))
+    if LOG.get("hunter"):
+        lines.append(f"Hunter: {LOG['hunter']}")
     if LOG.get("named"):
         lines.append(f"Named decision-makers found (influencer/partnerships people): {LOG['named']}")
     if LOG_LINKEDIN:
