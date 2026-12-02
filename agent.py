@@ -726,6 +726,111 @@ def send_pitches(rows, limit):
             LOG["errors"].append(f"Pitch to {r['email']} failed: {e}")
 
 
+
+# ---------------- 4b. opportunities scout (open creator calls / castings / ambassador programmes) ----------------
+OPPS_FILE = "opps.enc"
+LOG_OPP_FORMS = []
+MAX_OPP_EMAILS = 5
+MAX_OPP_FORMS = 5
+
+
+def load_opps():
+    text = read_private(OPPS_FILE)
+    return json.loads(text) if text else {}
+
+
+def scout_opportunities(rows):
+    seen = load_opps()
+    prompt = (
+        "Search the web for OPEN, currently-accepting opportunities for content creators that a London-based creator "
+        "could apply to now. She has 47K TikTok and 26K Instagram followers, a 12M-view video, an audience that is "
+        "mostly women aged 25-44 in the US and UK, makes hot-take commentary videos on life, standards and self-worth, "
+        "and is diversifying into beauty. Look for: brands or agencies saying 'creators wanted' / 'we're looking for "
+        "creators', UGC creator casting calls, brand ambassador or creator programmes taking applications, PR list / "
+        "seeding sign-ups for beauty, lifestyle, fashion, wellness and haircare brands. Prefer UK or worldwide; US is fine.\n"
+        "Only include opportunities posted or still open in the last 45 days. Exclude anything that charges the creator a "
+        "fee, MLM/network-marketing, adult content, gambling, crypto, and generic job boards.\n"
+        "For each, say how to apply: 'email' (only if an application email address is written on the page you saw - "
+        "never guess one), 'form' (an application form or sign-up page), or 'platform' (needs an app/account).\n"
+        "Return ONLY a JSON array (max 12): [{\"title\": \"\", \"company\": \"\", \"how\": \"email|form|platform\", "
+        "\"apply_email\": \"\", \"apply_url\": \"\", \"deadline\": \"\", \"what_they_want\": \"\", \"source_url\": \"\"}]")
+    try:
+        found = extract_json(claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=16000,
+                                    tools=[WEB_SEARCH])) or []
+    except Exception as e:
+        LOG["errors"].append(f"Opportunity search failed: {e}")
+        return
+    have_emails = {r["email"].lower() for r in rows if r["email"]}
+    emails_sent = 0
+    for o in found if isinstance(found, list) else []:
+        key = norm((o.get("apply_url") or o.get("source_url") or "") + (o.get("apply_email") or "") + (o.get("title") or ""))
+        if not key or key in seen or not (o.get("source_url") or o.get("apply_url") or "").startswith("http"):
+            continue
+        em = (o.get("apply_email") or "").strip().lower()
+        if o.get("how") == "email" and valid_email(em) and em not in have_emails and emails_sent < MAX_OPP_EMAILS:
+            try:
+                subject, body = write_application(o)
+                if TEST_MODE:
+                    send_email(GMAIL_USER, f"[TEST OPPORTUNITY -> {o.get('company')} <{em}>] {subject}", body)
+                else:
+                    mid = send_email(em, subject, body)
+                    rows.append({k: "" for k in FIELDS} | {
+                        "company": o.get("company") or o.get("title") or "Opportunity", "type": "opportunity",
+                        "email": em, "named": "yes", "hook": (o.get("what_they_want") or "")[:300],
+                        "source_url": o.get("source_url") or o.get("apply_url") or "",
+                        # one follow-up only (at day 10) for applications
+                        "status": "followup1", "followups": "1", "sent_at": now_iso(), "last_sent_at": now_iso(),
+                        "subject": subject, "message_ids": mid, "added_at": now_iso(), "notes": "applied to opportunity"})
+                    have_emails.add(em)
+                    human_pause()
+                emails_sent += 1
+                LOG.setdefault("opp_applied", []).append(o)
+                seen[key] = now_iso()
+            except Exception as e:
+                LOG["errors"].append(f"Application to {o.get('company')} failed: {e}")
+        elif o.get("how") in ("form", "platform", "email") and len(LOG_OPP_FORMS) < MAX_OPP_FORMS:
+            LOG_OPP_FORMS.append(o)
+            seen[key] = now_iso()
+    if not TEST_MODE:
+        write_private(OPPS_FILE, json.dumps(seen, indent=1))
+
+
+def write_application(o):
+    system = (
+        "You write short, confident applications for a creator, British English, plain text, no markdown, bullets as '•'. "
+        "Use the stats in proof_points exactly. Never invent anything. Never use em dashes. "
+        "Follow every rule in writing_rules strictly.\n\n"
+        f"CREATOR PROFILE:\n{json.dumps(PROFILE, indent=1)}")
+    user = (
+        f"Write her application for this opportunity:\nTitle: {o.get('title')}\nCompany: {o.get('company')}\n"
+        f"What they want: {o.get('what_they_want')}\nDeadline: {o.get('deadline')}\n\n"
+        "Under 170 words: say which opportunity she's applying for, who she is (one line), the proof points as bullets, "
+        "why she fits what they asked for, both sample links, and the signature exactly as given. No prices.\n"
+        "Reply in exactly this format:\nSUBJECT: <subject line>\nBODY:\n<email body>")
+    for _ in range(2):
+        try:
+            subject, body = parse_email(claude(WRITER_MODELS, [{"role": "user", "content": user}],
+                                               system=system, max_tokens=4000))
+            if PROFILE["email"] in body:
+                return subject, body
+        except ValueError:
+            pass
+    raise ValueError("application writer returned no usable email")
+
+
+def form_answers(o):
+    prompt = (
+        f"Opportunity: {o.get('title')} at {o.get('company')}. They want: {o.get('what_they_want')}.\n"
+        f"Creator profile: {json.dumps({k: PROFILE[k] for k in ('name', 'tiktok', 'instagram', 'proof_points', 'content_style', 'samples', 'writing_rules')})}\n"
+        "Write ready-to-paste answers for a typical application form: (1) a 40-word bio, (2) a 50-word 'why I'm a great "
+        "fit for this', (3) one line of stats. Plain text, British English, no em dashes, follow writing_rules. "
+        "Label them Bio:, Why me:, Stats:")
+    try:
+        return claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=3000).strip()
+    except Exception:
+        return ""
+
+
 # ---------------- 5. report ----------------
 def report(rows):
     counts = {}
@@ -758,6 +863,22 @@ def report(rows):
         lines.append(f"Said no: {', '.join(x['row']['company'] for x in closed)}")
     if LOG["bounced"]:
         lines.append(f"Bounced (will find new contacts): {', '.join(r['company'] for r in LOG['bounced'])}")
+    if LOG.get("opp_applied"):
+        lines.append(f"\n🎬 OPPORTUNITIES APPLIED TO BY EMAIL ({len(LOG['opp_applied'])}):")
+        for o in LOG["opp_applied"]:
+            lines.append(f"• {o.get('title')} - {o.get('company')} ({o.get('apply_email')})")
+    if LOG_OPP_FORMS:
+        lines.append(f"\n📝 OPPORTUNITIES FOR YOU TO APPLY TO (form or app, about 2 minutes each):")
+        for o in LOG_OPP_FORMS:
+            lines.append(f"\n• {o.get('title')} - {o.get('company')}"
+                         + (f" | deadline: {o['deadline']}" if o.get("deadline") else ""))
+            lines.append(f"  Apply: {o.get('apply_url') or o.get('source_url')}")
+            if o.get("what_they_want"):
+                lines.append(f"  They want: {o['what_they_want'][:250]}")
+            ans = form_answers(o)
+            if ans:
+                lines.append("  Ready answers:\n    " + ans.replace("\n", "\n    "))
+        lines.append("")
     lines.append(f"New people researched: {LOG['found']}")
     waiting = len([r for r in rows if r["status"] == "new" and r.get("named") != "yes"])
     if waiting:
@@ -819,6 +940,9 @@ def main():
     send_pitches(rows, limit)
     save_contacts(rows)
     save_searched(searched)
+
+    scout_opportunities(rows)
+    save_contacts(rows)
     report(rows)
 
 
