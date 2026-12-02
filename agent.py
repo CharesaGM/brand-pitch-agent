@@ -750,10 +750,14 @@ def scout_opportunities(rows):
         "seeding sign-ups for beauty, lifestyle, fashion, wellness and haircare brands. Prefer UK or worldwide; US is fine.\n"
         "Only include opportunities posted or still open in the last 45 days. Exclude anything that charges the creator a "
         "fee, MLM/network-marketing, adult content, gambling, crypto, and generic job boards.\n"
+        f"She must actually qualify: exclude listings whose age range, gender, location or ethnicity requirements she "
+        f"does not meet (her details, for filtering only: {json.dumps(PROFILE.get('eligibility', {}))}). "
+        f"Exclude paid gigs whose stated fee is below {PROFILE['rates_gbp']['ugc_video']} GBP per video. Ambassador or "
+        "community programmes paid in products, vouchers or commission are allowed, but put 'perks, not cash' in pay.\n"
         "For each, say how to apply: 'email' (only if an application email address is written on the page you saw - "
         "never guess one), 'form' (an application form or sign-up page), or 'platform' (needs an app/account).\n"
         "Return ONLY a JSON array (max 12): [{\"title\": \"\", \"company\": \"\", \"how\": \"email|form|platform\", "
-        "\"apply_email\": \"\", \"apply_url\": \"\", \"deadline\": \"\", \"what_they_want\": \"\", \"source_url\": \"\"}]")
+        "\"apply_email\": \"\", \"apply_url\": \"\", \"deadline\": \"\", \"pay\": \"\", \"what_they_want\": \"\", \"source_url\": \"\"}]")
     try:
         found = extract_json(claude(WRITER_MODELS, [{"role": "user", "content": prompt}], max_tokens=16000,
                                     tools=[WEB_SEARCH])) or []
@@ -805,7 +809,8 @@ def write_application(o):
         f"Write her application for this opportunity:\nTitle: {o.get('title')}\nCompany: {o.get('company')}\n"
         f"What they want: {o.get('what_they_want')}\nDeadline: {o.get('deadline')}\n\n"
         "Under 170 words: say which opportunity she's applying for, who she is (one line), the proof points as bullets, "
-        "why she fits what they asked for, both sample links, and the signature exactly as given. No prices.\n"
+        "why she fits what they asked for, both sample links, and the signature exactly as given. No prices. "
+        "Never mention her age, ethnicity or the eligibility details.\n"
         "Reply in exactly this format:\nSUBJECT: <subject line>\nBODY:\n<email body>")
     for _ in range(2):
         try:
@@ -823,8 +828,8 @@ def form_answers(o):
         f"Opportunity: {o.get('title')} at {o.get('company')}. They want: {o.get('what_they_want')}.\n"
         f"Creator profile: {json.dumps({k: PROFILE[k] for k in ('name', 'tiktok', 'instagram', 'proof_points', 'content_style', 'samples', 'writing_rules')})}\n"
         "Write ready-to-paste answers for a typical application form: (1) a 40-word bio, (2) a 50-word 'why I'm a great "
-        "fit for this', (3) one line of stats. Plain text, British English, no em dashes, follow writing_rules. "
-        "Label them Bio:, Why me:, Stats:")
+        "fit for this', (3) one line of stats. Write in the first person (I, my). Plain text only: no markdown, no bold, "
+        "no warnings or notes to her, no em dashes. Follow writing_rules. Label them Bio:, Why me:, Stats:")
     try:
         return claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=3000).strip()
     except Exception:
@@ -871,6 +876,7 @@ def report(rows):
         lines.append(f"\n📝 OPPORTUNITIES FOR YOU TO APPLY TO (form or app, about 2 minutes each):")
         for o in LOG_OPP_FORMS:
             lines.append(f"\n• {o.get('title')} - {o.get('company')}"
+                         + (f" | pay: {o['pay']}" if o.get("pay") else "")
                          + (f" | deadline: {o['deadline']}" if o.get("deadline") else ""))
             lines.append(f"  Apply: {o.get('apply_url') or o.get('source_url')}")
             if o.get("what_they_want"):
