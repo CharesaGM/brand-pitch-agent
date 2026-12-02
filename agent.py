@@ -627,7 +627,7 @@ def find_named_contacts(rows, searched):
 
 def linkedin_note(item):
     prompt = (f"Write a LinkedIn connection note (max 200 characters, no emojis, no links) from Charesa Gayle, "
-              f"a London creator with 12M views on her biggest video who makes makeup tutorials, to {item['name']} "
+              f"a London creator known for hot-take commentary videos (12M views on her biggest) who is moving into beauty partnerships, to {item['name']} "
               f"({item['title']}) at {item['company']}. Just say who she is and that she'd love to connect about "
               f"creator partnerships. Return only the note.")
     try:
@@ -650,15 +650,15 @@ def write_pitch(r):
         "Follow every rule in writing_rules strictly.\n\n"
         f"CREATOR PROFILE:\n{json.dumps(PROFILE, indent=1)}\n\n"
         "STRUCTURE (adapt the wording to each company):\n"
-        "Subject: short and specific to the company, e.g. '12M-view creator: makeup tutorials for [Company]'. "
+        "Subject: short and specific to the company, e.g. '12M-view London creator x [Company]'. Never describe her as a makeup or beauty creator. "
         "The subject must not imply she has used their products unless they are in brands_already_used_on_camera.\n"
         "1. Greeting: 'Hi [first name],' or 'Hi [Company] team,'\n"
         "2. One line intro: London-based creator, TikTok + Instagram handles and follower counts.\n"
         "3. The proof points as 3 bullets.\n"
-        "4. Brand: one or two sentences on why their products suit her makeup tutorials (use the used-on-camera note if given). "
+        "4. Brand: one or two sentences on why their products fit her audience of women and her videos: woven into her hot-take videos, where she is always in full glam, or in her new lip tutorials as she diversifies into beauty (use the used-on-camera note if given). "
         "Agency: say she'd love to be considered for their beauty and lifestyle clients, naming 1-2 from the hook.\n"
         "5. The offer as 2 bullets, worded as in 'offer'.\n"
-        "6. 'Two recent lip tutorials:' then both sample links on their own lines.\n"
+        "6. 'Two recent lip videos:' then both sample links on their own lines.\n"
         f"7. One short line saying she'd love to be part of their upcoming {SEASON} campaigns.\n"
         "8. Close: happy to share her rate card. If writing to a named person, ask if they'd be open to a quick chat "
         "(never ask them who the right person is). Only if writing to a team inbox, ask who the best person is.\n"
