@@ -89,6 +89,7 @@ SEASON = {11: "Christmas and New Year", 12: "New Year and Valentine's", 1: "Vale
 HUNTER_KEY = os.environ.get("HUNTER_API_KEY", "").strip()
 HUNTER_MAX_TRIES = 25      # lookups that find nothing are free, so try plenty
 HUNTER_PER_LOOKUP = 2      # max emails revealed when searching a whole company
+HUNTER_MONTHLY_CAP = 30    # this agent's share of the shared Hunter allowance (the job agent gets 20)
 PIPELINE_TARGET = 25       # keep this many researched people waiting for an email
 LOG_LINKEDIN = []
 LOG = {"sent": [], "followups": [], "replies": [], "bounced": [], "rate_cards": [],
@@ -547,15 +548,21 @@ def row_domain(r):
     return "" if d in FREEMAIL else d
 
 
-def hunter_daily_budget():
-    """Spread every Hunter credit evenly over the weekdays left before the credits reset,
-    so the full allowance is used each month and never runs out early."""
+def hunter_daily_budget(searched):
+    """Spread this agent's share of the Hunter credits (HUNTER_MONTHLY_CAP) evenly over the
+    weekdays left before the credits reset. The job agent shares the same Hunter account."""
     acc = (hunter_get("account", {}).get("data") or {})
-    remaining = int(float(((acc.get("requests") or {}).get("credits") or {}).get("remaining") or 0))
+    account_left = int(float(((acc.get("requests") or {}).get("credits") or {}).get("remaining") or 0))
+    reset_s = acc.get("reset_date") or ""
     try:
-        reset = datetime.strptime(acc.get("reset_date") or "", "%Y-%m-%d").date()
+        reset = datetime.strptime(reset_s, "%Y-%m-%d").date()
     except ValueError:
         reset = (NOW + timedelta(days=30)).date()
+    mine = searched.get("__hunter__") or {}
+    if mine.get("cycle") != reset_s:
+        mine = {"cycle": reset_s, "used": 0}
+        searched["__hunter__"] = mine
+    remaining = max(0, min(account_left, HUNTER_MONTHLY_CAP - int(mine.get("used", 0))))
     day, weekdays = NOW.date(), 0
     while day < reset:
         weekdays += day.weekday() < 5
@@ -571,8 +578,8 @@ def find_named_contacts(rows, searched):
     budget = 0
     if HUNTER_KEY:
         try:
-            remaining, budget = hunter_daily_budget()
-            LOG["hunter"] = f"{remaining} credits left this cycle, today's target {budget}"
+            remaining, budget = hunter_daily_budget(searched)
+            LOG["hunter"] = f"{remaining} of my {HUNTER_MONTHLY_CAP} monthly credits left, today's target {budget}"
         except Exception as e:
             LOG["errors"].append(f"Hunter account check failed: {e}")
     order = [norm(c) for c in PROFILE["targets"]["brands"] + PROFILE["targets"]["agencies"]]
@@ -642,6 +649,8 @@ def find_named_contacts(rows, searched):
             LOG_LINKEDIN.append({"company": r["company"], "name": r["contact_name"], "title": r["role"],
                                  "url": r["person_url"]})
     LOG["named_credits"] = usage["used"]
+    if "__hunter__" in searched:
+        searched["__hunter__"]["used"] = int(searched["__hunter__"].get("used", 0)) + usage["used"]
 
 
 def linkedin_note(item):
