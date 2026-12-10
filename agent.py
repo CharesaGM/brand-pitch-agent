@@ -4,7 +4,7 @@ Finds published creator/PR contacts at beauty brands and influencer agencies,
 sends personalised pitches from Gmail, follows up, replies with rates when asked,
 and emails a daily report.
 """
-import os, io, re, csv, json, urllib.request, urllib.error, urllib.parse, ssl, time, random, smtplib, imaplib, email
+import os, io, re, csv, json, math, urllib.request, urllib.error, urllib.parse, ssl, time, random, smtplib, imaplib, email
 from email.message import EmailMessage
 from email.utils import make_msgid, formatdate, parseaddr
 from email.header import decode_header, make_header
@@ -38,6 +38,25 @@ def write_private(enc_name, text, plain_name=None):
 
 # ---------------- settings ----------------
 PROFILE = json.loads(read_private("profile.enc", "profile.json"))
+
+# Rates raised on 10 Dec 2026 ("Raise Your Price"): every stored rate goes up 45%, rounded to the nearest £50.
+# Kept as a percentage so her actual rates stay private in the encrypted profile.
+RATE_RAISE = 1.45
+def _raise_gbp(n):
+    return int(math.floor(float(n) * RATE_RAISE / 50 + 0.5) * 50)
+def _raise_rates(obj, money_strings=False):
+    if isinstance(obj, dict):
+        return {k: _raise_rates(v, money_strings or "rate" in k.lower()) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_raise_rates(v, money_strings) for v in obj]
+    if isinstance(obj, (int, float)) and not isinstance(obj, bool) and money_strings:
+        return _raise_gbp(obj)
+    if isinstance(obj, str) and money_strings:
+        return re.sub(r"£\s?(\d+(?:,\d{3})*)", lambda m: "£" + str(_raise_gbp(m.group(1).replace(",", ""))), obj)
+    return obj
+for _k in list(PROFILE.keys()):
+    if "rate" in _k.lower():
+        PROFILE[_k] = _raise_rates(PROFILE[_k], True)
 GMAIL_USER = PROFILE["email"]
 GMAIL_PW = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "").strip()
 TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
