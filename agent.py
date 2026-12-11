@@ -192,6 +192,11 @@ def valid_email(e):
     return not any(b in e for b in BAD_LOCALPARTS)
 
 
+def is_excluded(company):
+    c = norm(company)
+    return any(norm(x) and (norm(x) in c or c in norm(x)) for x in PROFILE.get("excluded_companies", []))
+
+
 def is_premium(company):
     c = norm(company)
     return any(norm(p) in c or c in norm(p) for p in PROFILE.get("premium_brands", []))
@@ -429,7 +434,7 @@ def do_followups(rows):
     d1, d2 = PROFILE.get("followup_after_days", [5, 10])
     for r in rows:
         sent = parse_iso(r["sent_at"])
-        if not sent:
+        if not sent or is_excluded(r["company"]):
             continue
         age = (NOW - sent).days
         n = int(r["followups"] or 0)
@@ -528,7 +533,7 @@ def discover(rows, searched, needed):
             name = (f.get("contact_name") or "").strip()
             clean = lambda x: (x or "").strip().lower().replace("https://", "").replace("http://", "").replace("www.", "").strip("/")
             domain = " ".join(dict.fromkeys(x for x in (clean(f.get("domain")), clean(f.get("email_domain"))) if x))
-            if not comp or not name or norm(comp) in have_companies:
+            if not comp or not name or norm(comp) in have_companies or is_excluded(comp):
                 continue
             if em and (not valid_email(em) or em in have_emails):
                 em = ""
@@ -790,7 +795,8 @@ def send_pitches(rows, limit):
     if TEST_MODE:   # preview: show pitches for researched people even before their email is found
         queue = [r for r in rows if r["status"] == "new" and r["contact_name"]][:limit]
     else:
-        queue = [r for r in rows if r["status"] == "new" and r.get("named") == "yes" and r["email"]][:limit]
+        queue = [r for r in rows if r["status"] == "new" and r.get("named") == "yes" and r["email"]
+                 and not is_excluded(r["company"])][:limit]
     for r in queue:
         try:
             subject, body = write_pitch(r)
