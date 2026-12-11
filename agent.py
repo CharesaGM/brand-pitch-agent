@@ -302,14 +302,31 @@ def check_inbox(rows):
             subj = dec(msg.get("Subject", ""))
             threaded = any(i in refs for i in our_ids)
             same_person_reply = frm == addr and subj.lower().startswith(("re:", "aw:", "fw:", "fwd:"))
-            if not (threaded or same_person_reply):
+            auto = is_auto_reply(msg, subj) and (frm == addr or threaded or frm.split("@")[-1] == domain)
+            if not (threaded or same_person_reply or auto):
                 continue
-            handle_reply(r, msg, frm, subj)
+            mid = (msg.get("Message-ID") or "").strip()
+            if mid and mid in r["notes"]:
+                continue          # this auto-reply was already dealt with on an earlier run
+            if handle_reply(r, msg, frm, subj, rows) == "ooo":
+                continue          # keep looking in case a real reply came in too
             break
     M.logout()
 
 
-def handle_reply(r, msg, frm, subj):
+AUTO_SUBJECTS = ("automatic reply", "auto reply", "auto-reply", "autoreply", "out of office", "out of the office",
+                 "ooo", "away from", "on leave", "maternity leave", "absence")
+
+
+def is_auto_reply(msg, subj):
+    s = subj.lower()
+    if any(s.startswith(p) or p in s[:40] for p in AUTO_SUBJECTS):
+        return True
+    auto = (msg.get("Auto-Submitted") or "").lower()
+    return (auto and auto != "no") or bool(msg.get("X-Autoreply") or msg.get("X-Autorespond"))
+
+
+def handle_reply(r, msg, frm, subj, rows=None):
     text = strip_quoted(body_text(msg))
     prompt = (
         "A creator sent a pitch email to a beauty brand/agency. Classify their reply.\n"
@@ -319,12 +336,17 @@ def handle_reply(r, msg, frm, subj):
         "Also pull out what they are offering or asking for (use null if not mentioned).\n"
         "Return ONLY JSON: {\"category\": \"...\", \"summary\": \"one sentence\", "
         "\"their_budget_gbp\": number or null, \"deliverables\": \"...\" or null, "
-        "\"usage_rights\": \"...\" or null, \"exclusivity\": \"...\" or null, \"deadline\": \"...\" or null}\n\n"
+        "\"usage_rights\": \"...\" or null, \"exclusivity\": \"...\" or null, \"deadline\": \"...\" or null, "
+        "\"forward_to\": \"the email address the message says to contact instead, exactly as written, or null\", "
+        "\"forward_name\": \"that person's name if given, or null\", \"return_date\": \"...\" or null}\n"
+        "An out-of-office, maternity/parental leave, left-the-company or 'no longer monitored' auto-reply counts as "
+        "out_of_office.\n\n"
         f"From: {frm}\nSubject: {subj}\n\n{text}")
     res = extract_json(claude(FAST_MODELS, [{"role": "user", "content": prompt}], max_tokens=2000)) or {}
     cat = res.get("category", "other")
     if cat == "out_of_office":
-        return
+        handle_out_of_office(r, msg, frm, text, res, rows if rows is not None else [])
+        return "ooo"
     r["reply_category"] = cat
     r["reply_summary"] = res.get("summary", "")
     r["status"] = "closed" if cat == "not_interested" else "replied"
@@ -347,6 +369,40 @@ def handle_reply(r, msg, frm, subj):
             LOG["rate_cards"].append(r)
         except Exception as e:
             LOG["errors"].append(f"Rate reply to {frm} failed: {e}")
+
+
+def handle_out_of_office(r, msg, frm, text, res, rows):
+    """Out of office / on leave: if the auto-reply names someone else to contact, re-send the pitch to them."""
+    mid = (msg.get("Message-ID") or "").strip() or now_iso()
+    back = res.get("return_date") or ""
+    r["notes"] = (r["notes"] + f" ooo:{mid}" + (f" back:{back}" if back else "")).strip()
+    target = (res.get("forward_to") or "").strip().lower().strip("<>.,;")
+    # only use an address that is literally written in the auto-reply (never a guessed one)
+    written = {e.lower() for e in re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", text)}
+    if not target or target not in written:
+        others = [e for e in written if e not in (frm, r["email"].lower())]
+        target = others[0] if len(others) == 1 and not target else (target if target in written else "")
+    taken = {x["email"].lower() for x in rows}
+    LOG.setdefault("ooo", []).append({"company": r["company"], "who": r["contact_name"] or frm, "back": back,
+                                      "forwarded_to": ""})
+    if not target or not valid_email(target) or target in (frm, r["email"].lower()) or target in taken:
+        return
+    try:
+        who = r["contact_name"] or frm
+        fake = dict(r, contact_name=res.get("forward_name") or "", email=target)
+        subject, body = write_pitch(fake, extra=(
+            f"Start with one short friendly line saying {who.split()[0] if r['contact_name'] else 'your colleague'}'s "
+            f"out-of-office message pointed you to this address, then continue with the pitch as normal."))
+        new_mid = send_email(target, subject, body)
+        rows.append({k: "" for k in FIELDS} | {
+            "company": r["company"], "type": r["type"], "email": target, "named": "yes",
+            "contact_name": res.get("forward_name") or "", "domain": r.get("domain", ""), "hook": r["hook"],
+            "status": "sent", "followups": "0", "sent_at": now_iso(), "last_sent_at": now_iso(),
+            "subject": subject, "message_ids": new_mid, "added_at": now_iso(),
+            "source_url": "out-of-office forward", "notes": f"forwarded from {r['email']} auto-reply"})
+        LOG["ooo"][-1]["forwarded_to"] = target
+    except Exception as e:
+        LOG["errors"].append(f"Re-sending {r['company']} pitch to forwarding address failed: {e}")
 
 
 def write_rate_reply(r, their_text, their_budget):
@@ -665,7 +721,7 @@ def linkedin_note(item):
 
 
 # ---------------- 4. pitches ----------------
-def write_pitch(r):
+def write_pitch(r, extra=""):
     used = PROFILE.get("brands_already_used_on_camera", {})
     used_line = next((v for k, v in used.items() if norm(k) in norm(r["company"]) or norm(r["company"]) in norm(k)), "")
     system = (
@@ -694,7 +750,8 @@ def write_pitch(r):
     user = (
         f"Company: {r['company']} ({r['type']})\nContact name: {r['contact_name'] or 'unknown'}\n"
         f"Role: {r['role'] or 'unknown'}\nHook/research: {r['hook']}\n"
-        f"Used on camera note: {used_line or 'NONE - do not claim she has used their products'}\n\n"
+        f"Used on camera note: {used_line or 'NONE - do not claim she has used their products'}\n"
+        + (f"Extra instruction: {extra}\n" if extra else "") + "\n"
         "Reply in exactly this format and nothing else:\nSUBJECT: <subject line>\nBODY:\n<email body>")
     last_err = None
     for _ in range(3):
@@ -884,6 +941,13 @@ def report(rows):
             if r in LOG["rate_cards"]:
                 lines.append("  Agent sent your rate card and asked for their brief. Nothing confirmed.")
             lines.append(f"  Their message: {x['text'][:400]}")
+        lines.append("")
+    if LOG.get("ooo"):
+        lines.append("↪️ OUT OF OFFICE:")
+        for o in LOG["ooo"]:
+            lines.append(f"• {o['company']} ({o['who']})" + (f", back {o['back']}" if o["back"] else "")
+                         + (f" - pitch re-sent to the forwarding address {o['forwarded_to']}" if o["forwarded_to"]
+                            else " - no forwarding address given, follow-ups continue as normal"))
         lines.append("")
     lines.append(f"Pitches sent today: {len(LOG['sent'])}")
     for r in LOG["sent"]:
